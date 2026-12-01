@@ -330,51 +330,26 @@ fn spawn_pair_report(
         tokio::time::sleep(Duration::from_secs(2)).await;
         let mut last_log: Option<String> = None;
         loop {
-            let report = pc.get_stats().await;
-            let mut nominated: Option<&webrtc::stats::ICECandidatePairStats> = None;
-            let mut dc_sent = 0u64;
-            for s in report.reports.values() {
-                match s {
-                    webrtc::stats::StatsReportType::CandidatePair(p) if p.nominated => {
-                        nominated = Some(p);
-                    }
-                    webrtc::stats::StatsReportType::DataChannel(dc) => {
-                        dc_sent += dc.bytes_sent as u64;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(p) = nominated {
-                let local = report.reports.get(&p.local_candidate_id);
-                let remote = report.reports.get(&p.remote_candidate_id);
-                let (lt, lip, lport) = candidate_parts(local);
-                let (rt, rip, rport) = candidate_parts(remote);
-                let rtt_ms = p.current_round_trip_time * 1000.0;
-                let kind = if lt == "relay" || rt == "relay" {
-                    "relay"
-                } else if lt == "host" && rt == "host" && is_private_ip(&lip) && is_private_ip(&rip)
-                {
-                    "lan"
-                } else {
-                    "direct"
-                };
-                let detail = format!("{lt} {lip}:{lport} → {rt} {rip}:{rport}");
-                let summary = format!("{kind} {detail} rtt={rtt_ms:.0}ms sent={:.1}KB",
-                    dc_sent as f64 / 1024.0);
+            // 只用 ICE 真正选中的候选对：get_stats() 的 nominated 会保留多个历史候选对，
+            // reports 又是 HashMap，取「最后一个 nominated」会让状态栏来回跳。
+            let dtls = pc.sctp().transport();
+            let selected = dtls.ice_transport().get_selected_candidate_pair().await;
+            if let Some((kind, detail)) =
+                selected.as_ref().and_then(|p| classify_pair(&p.to_string()))
+            {
+                let summary = format!("{kind} {detail}");
                 if last_log.as_deref() != Some(summary.as_str()) {
                     info!("🔗 链路: {summary}");
                     last_log = Some(summary);
                 }
                 {
                     let mut g = info.lock();
-                    g.kind = kind.to_string();
+                    g.kind = kind.clone();
                     g.detail = detail.clone();
                 }
                 if let Some(s) = sink.as_ref() {
-                    // ICE 统计里的 RTT 在 webrtc-rs 上常为 0，优先用 ctrl 通道实测值
-                    let measured = *rtt_ewma.lock();
-                    let rtt = if measured > 0.0 { measured } else { rtt_ms };
-                    s(SessionEvent::Link { kind: kind.into(), detail, rtt_ms: rtt });
+                    // 统计里的 RTT 在 webrtc-rs 上恒为 0，直接用 ctrl 通道实测的 EWMA
+                    s(SessionEvent::Link { kind, detail, rtt_ms: *rtt_ewma.lock() });
                 }
             }
             // 会话关闭后 pc 状态会断开，继续空转没有意义。
@@ -389,18 +364,36 @@ fn spawn_pair_report(
     });
 }
 
-fn candidate_parts(
-    s: Option<&webrtc::stats::StatsReportType>,
-) -> (String, String, u32) {
-    match s {
-        Some(webrtc::stats::StatsReportType::LocalCandidate(c))
-        | Some(webrtc::stats::StatsReportType::RemoteCandidate(c)) => (
-            c.candidate_type.to_string(),
-            c.ip.to_string(),
-            c.port as u32,
-        ),
-        _ => ("unknown".into(), "?".into(), 0),
-    }
+/// 从 `RTCIceCandidatePair` 的 Display 文本判断链路类型：
+/// `(local) udp host 192.168.1.5:54321 <-> (remote) udp host 192.168.1.7:54322`
+/// webrtc 0.11 没有暴露 pair 的字段，只能按它稳定的输出格式解析候选类型与地址。
+fn classify_pair(text: &str) -> Option<(String, String)> {
+    let (l, r) = text.split_once(" <-> ")?;
+    let (lt, lip, lport) = parse_candidate(l.trim_start_matches("(local) "))?;
+    let (rt, rip, rport) = parse_candidate(r.trim_start_matches("(remote) "))?;
+    let kind = if lt == "relay" || rt == "relay" {
+        "relay"
+    } else if lt == "host" && rt == "host" && is_private_ip(&lip) && is_private_ip(&rip) {
+        "lan"
+    } else {
+        "direct"
+    };
+    Some((
+        kind.to_string(),
+        format!("{lt} {lip}:{lport} → {rt} {rip}:{rport}"),
+    ))
+}
+
+/// 解析候选串 `udp host 1.2.3.4:5678`；srflx/prflx 之后可能再跟 related address。
+fn parse_candidate(s: &str) -> Option<(String, String, u32)> {
+    let mut parts = s.split_whitespace();
+    let _protocol = parts.next()?;
+    let typ = parts.next()?.to_string();
+    let addr = parts.next()?;
+    let (ip, port) = addr.rsplit_once(':')?;
+    // related address 可能紧贴端口输出，只取端口开头的数字
+    let port: String = port.chars().take_while(|c| c.is_ascii_digit()).collect();
+    Some((typ, ip.to_string(), port.parse().ok()?))
 }
 
 pub(crate) fn build_rtc_config(ice_servers: &[String]) -> RTCConfiguration {
@@ -2336,5 +2329,30 @@ mod tests {
         assert_eq!(servers[0].urls[0], "stun:a:19302");
         assert_eq!(servers[1].urls[0], "turn:b:3478");
         assert!(servers[1].username.is_empty());
+    }
+
+    #[test]
+    fn classify_selected_candidate_pairs() {
+        // 私网 host ↔ host：局域网直连
+        let lan = classify_pair(
+            "(local) udp host 192.168.1.5:54321 <-> (remote) udp host 192.168.1.7:54322",
+        )
+        .unwrap();
+        assert_eq!(lan.0, "lan");
+        assert_eq!(lan.1, "host 192.168.1.5:54321 → host 192.168.1.7:54322");
+
+        // 公网 srflx ↔ srflx（带 related address）：普通直连
+        let direct = classify_pair(
+            "(local) udp srflx 203.0.113.5:62000 10.0.0.2 <-> (remote) udp srflx 198.51.100.7:62001 10.0.0.3",
+        )
+        .unwrap();
+        assert_eq!(direct.0, "direct");
+
+        // 任一侧是 relay：中转
+        let relay = classify_pair(
+            "(local) udp host 10.0.0.2:5000 <-> (remote) udp relay 198.51.100.8:49160",
+        )
+        .unwrap();
+        assert_eq!(relay.0, "relay");
     }
 }

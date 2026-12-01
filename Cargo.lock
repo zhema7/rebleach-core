@@ -4655,7 +4655,7 @@ dependencies = [
 
 [[package]]
 name = "rebleach-app"
-version = "0.3.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4682,7 +4682,7 @@ dependencies = [
 
 [[package]]
 name = "rebleach-client"
-version = "0.3.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4716,7 +4716,7 @@ dependencies = [
 
 [[package]]
 name = "rebleach-server"
-version = "0.3.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -4743,7 +4743,7 @@ dependencies = [
 
 [[package]]
 name = "rebleach-ui-shim"
-version = "0.3.0"
+version = "0.4.1"
 dependencies = [
  "embed-manifest",
 ]
