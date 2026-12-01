@@ -203,8 +203,7 @@ ssh rbl-<device_id>
   REBLEACH_DEFAULT_SERVER=wss://your-server.example.com/ws cargo build --release
   ```
 
-- **自动更新地址**：`tauri.conf.json` / `tauri.agent.conf.json` 中的 endpoint 指向本项目的更新服务，
-  自建部署时请改成自己的地址；更新签名私钥由构建环境变量 `TAURI_SIGNING_PRIVATE_KEY` 提供，**不入库**。
+- **自动更新地址**：`tauri.conf.json` / `tauri.agent.conf.json` 中的 endpoint 默认是占位符，部署时替换成自己的更新服务地址；更新签名私钥由构建环境变量 `TAURI_SIGNING_PRIVATE_KEY` 提供，**不入库**。
 - **STUN / TURN**：默认使用公共 STUN；生产环境建议自建 coturn，并通过服务端
   `--turn-url` / `--turn-secret` 下发短期凭据。
 - **TLS 根证书**：`app/src-tauri/certs/rebleach-root.crt` 与 `client/certs/rebleach-root.crt`

@@ -30,6 +30,13 @@ logs_*.txt
 *.p12
 *.jks
 
+# IDE / 编辑器本地配置（不入库）
+.idea/
+.vscode/
+*.iml
+*.keystore
+*.so
+
 # 第三方虚拟显示驱动二进制：仓库只保留安装脚本，
 # 需要时自行获取 usbmmidd 后放入该目录（详见 app/src-tauri/resources/virtual-display/README.md）
 app/src-tauri/resources/virtual-display/*.inf

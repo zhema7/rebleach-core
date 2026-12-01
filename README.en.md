@@ -217,9 +217,7 @@ walkthrough.
   REBLEACH_DEFAULT_SERVER=wss://your-server.example.com/ws cargo build --release
   ```
 
-- **Auto-update endpoints**: the endpoints in `tauri.conf.json` / `tauri.agent.conf.json` point to this project's update
-  service. Change them for a self-hosted deployment. The update signing key is provided by `TAURI_SIGNING_PRIVATE_KEY`
-  at build time and is **never committed**.
+- **Auto-update endpoints**: the endpoints in `tauri.conf.json` / `tauri.agent.conf.json` are placeholders; replace them with your own update service URL at deployment time. The update signing key is provided by `TAURI_SIGNING_PRIVATE_KEY` at build time and is **never committed**.
 - **STUN / TURN**: public STUN is used by default. For production, run your own coturn and issue short-lived credentials
   through the server's `--turn-url` / `--turn-secret`.
 - **TLS root certificates**: `app/src-tauri/certs/rebleach-root.crt` and `client/certs/rebleach-root.crt` are **public

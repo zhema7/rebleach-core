@@ -138,7 +138,7 @@ fun buildBaseConfig(ctx: Context, server: String): JSONObject = JSONObject()
 @Composable
 fun AgentScreen(onRequestProjection: () -> Unit) {
     var events by remember { mutableStateOf<List<String>>(emptyList()) }
-    var serverText by remember { mutableStateOf("wss://198.51.100.8/ws") }
+    var serverText by remember { mutableStateOf("wss://rebleach.example.com/ws") }
     val ctx = LocalContext.current
 
     Column(
@@ -202,7 +202,7 @@ fun AgentScreen(onRequestProjection: () -> Unit) {
 @Composable
 fun ControllerScreen() {
     var status by remember { mutableStateOf("准备就绪") }
-    var serverText by remember { mutableStateOf("wss://198.51.100.8/ws") }
+    var serverText by remember { mutableStateOf("wss://rebleach.example.com/ws") }
     var peerIdText by remember { mutableStateOf("") }
     var events by remember { mutableStateOf<List<String>>(emptyList()) }
     var handle by remember { mutableStateOf(0L) }
