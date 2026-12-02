@@ -1,12 +1,49 @@
+<div align="center">
+
+<img src="docs/images/logo.svg" width="88" alt="Rebleach logo" />
+
 # Rebleach
 
-[English](README.en.md) | 简体中文
+**把任意一台 Windows 变成随手可用的远程工作站。**
 
-基于 **Rust + WebRTC + Tauri** 的 Windows 远程控制方案。主控端为带界面的桌面程序（GUI），
-被控端是纯托盘 / Windows 服务的无窗口 Agent，两者共用同一套信令协议；
-同时提供命令行自动化（远程命令 / 端口转发 / SSH / Ansible）与服务端一键安装接入。
+低延迟画面、无人值守 Agent、命令行与 SSH 自动化，一套协议全部打通。
+
+[English](README.en.md) · [使用说明](docs/Rebleach-使用说明.md) · [部署服务端](#运行服务端) · [命令行接入](#命令行-ssh-接入)
+
+![version](https://img.shields.io/badge/version-0.4.2-2dd4bf)
+![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0b1220)
+![rust](https://img.shields.io/badge/Rust-2024-orange)
+![license](https://img.shields.io/badge/license-PolyForm%20Strict%201.0-blue)
+
+</div>
 
 > 本项目用于**自有设备或已获明确授权的设备**的远程管理。请勿用于未授权的远程控制。
+
+## 界面预览
+
+<p align="center">
+  <img src="docs/images/connect.png" width="49%" alt="连接页：快速连接、最近设备、局域网发现" />
+  <img src="docs/images/session.png" width="49%" alt="远程会话：悬浮工具栏与链路状态" />
+</p>
+
+<p align="center"><sub>左：连接页 · 右：远程会话（界面示意）</sub></p>
+
+## 为什么选择 Rebleach
+
+| 能力 | 说明 |
+|---|---|
+| **连得上** | P2P 打洞优先，只有打不通才走 TURN；同一网段可局域网直连；断线自动重连，锁屏期间保持会话。 |
+| **扛得住** | WGC → DXGI → GDI 三级采集降级；GPU 下采样 + H.264 编码；1080p 帧池复用，无独显的老机器也能出画面。 |
+| **管得动** | 无窗口托盘 Agent + Windows 服务；安装令牌一键接入；设备、授权、审计、出包全部在自带管理后台完成。 |
+| **接得进** | `exec` 远程命令、`tunnel` 端口转发、OpenSSH ProxyCommand、Ansible 清单、终端录制回放。 |
+
+## 三步开始
+
+1. **装被控端**：安装 Rebleach Agent，托盘右键即可复制 ID 与 PIN。
+2. **连主控端**：打开 Rebleach Controller，输入 ID，按提示填写 PIN。
+3. **要自动化**：`rebleach-client exec <设备ID> -- "hostname"`，或用 `setup` 生成 SSH 配置。
+
+> 从源码构建见[构建](#构建)，服务端与一键接入见[运行服务端](#运行服务端)。
 
 ---
 

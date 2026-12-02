@@ -1,14 +1,50 @@
+<div align="center">
+
+<img src="docs/images/logo.svg" width="88" alt="Rebleach logo" />
+
 # Rebleach
 
-English | [简体中文](README.md)
+**Turn any Windows machine into a workstation you can reach from anywhere.**
 
-A Windows remote-control solution built with **Rust + WebRTC + Tauri**. The controller is a desktop
-application with a GUI, while the controlled side is a windowless tray app / Windows service agent.
-Both share the same signaling protocol. Rebleach also ships command-line automation (remote commands,
-port forwarding, SSH, Ansible) and one-click enrollment through the server.
+Low-latency screen, unattended agent, CLI and SSH automation — one protocol for all of it.
+
+[简体中文](README.md) · [Usage guide](docs/Rebleach-Usage.md) · [Server setup](#run-the-server) · [CLI access](#ssh-access-from-the-cli)
+
+![version](https://img.shields.io/badge/version-0.4.2-2dd4bf)
+![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0b1220)
+![rust](https://img.shields.io/badge/Rust-2024-orange)
+![license](https://img.shields.io/badge/license-PolyForm%20Strict%201.0-blue)
+
+</div>
 
 > This project is intended for remote management of **your own devices or devices you are explicitly
 > authorized to access**. Do not use it for unauthorized remote control.
+
+## Preview
+
+<p align="center">
+  <img src="docs/images/connect.png" width="49%" alt="Connect page: quick connect, recent devices, LAN discovery" />
+  <img src="docs/images/session.png" width="49%" alt="Remote session: floating toolbar and link status" />
+</p>
+
+<p align="center"><sub>Left: connect page · Right: remote session (illustrative)</sub></p>
+
+## Why Rebleach
+
+| Capability | What it gives you |
+|---|---|
+| **Gets through** | P2P hole punching first, TURN only as fallback; direct LAN mode on the same subnet; automatic reconnect and session keep-alive while locked. |
+| **Keeps up** | WGC → DXGI → GDI capture fallback; GPU downscaling + H.264 encoding; frame-pool reuse for 1080p, so machines without a discrete GPU still stream. |
+| **Stays manageable** | Windowless tray agent + Windows service; one-time enrollment tokens; devices, grants, audit and package delivery in the built-in admin UI. |
+| **Automates** | `exec` remote commands, `tunnel` port forwarding, OpenSSH ProxyCommand, Ansible inventory, terminal recording and replay. |
+
+## Three steps
+
+1. **Install the agent** — run the Rebleach Agent installer, then copy its ID and PIN from the tray menu.
+2. **Connect** — open Rebleach Controller, enter the ID and the PIN.
+3. **Automate** — `rebleach-client exec <device> -- "hostname"`, or generate an SSH config with `setup`.
+
+> Build from source: [Build](#build). Server and one-click enrollment: [Run the server](#run-the-server).
 
 ---
 

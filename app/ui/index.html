@@ -9,206 +9,191 @@
 </head>
 <body>
   <!-- 连接页 -->
-  <main id="connect-view" class="center">
-    <div class="home-grid">
-      <section class="card">
-        <h1>Rebleach</h1>
-        <p class="sub">主控端 · 远程桌面控制</p>
+  <main id="connect-view" class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+          <rect width="64" height="64" rx="15" fill="#0B1220"/>
+          <path d="M22 48V16h13.5a9 9 0 0 1 0 18H22" fill="none" stroke="#F2F7FF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M34.5 35.5 43 44" fill="none" stroke="#2DD4BF" stroke-width="5.5" stroke-linecap="round"/>
+          <path d="M48 48 40.2 45.9 45.9 40.2Z" fill="#2DD4BF"/>
+        </svg>
+        <div class="brand-text">
+          <b>Rebleach</b>
+          <span>主控端</span>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button id="open-access" type="button" class="btn ghost sm">接入与 SSH</button>
+      </div>
+    </header>
 
-        <form id="connect-form" autocomplete="off">
-          <label>
-            <span>中转节点</span>
+    <div class="home">
+      <section class="main-col">
+        <section class="hero card">
+          <div class="hero-head">
+            <h1>连接设备</h1>
+            <p>输入被控端 ID 即可连接，也可从最近记录继续。</p>
+          </div>
+          <form id="connect-form" autocomplete="off">
+            <div class="connect-row">
+              <label class="field grow">
+                <span>被控端 ID</span>
+                <input id="peer" placeholder="例如 482 913 776" spellcheck="false" />
+              </label>
+              <button id="connect-btn" type="submit" class="btn primary lg">连接</button>
+            </div>
+            <p id="connect-error" class="error"></p>
+            <details id="adv">
+              <summary>高级选项</summary>
+              <div class="grid2">
+                <label class="field">
+                  <span>帧率</span>
+                  <input id="fps" type="number" value="30" min="1" max="60" />
+                </label>
+                <label class="field">
+                  <span>STUN / TURN（可选）</span>
+                  <input id="ice" placeholder="默认内置，一般无需填写" spellcheck="false" />
+                </label>
+              </div>
+            </details>
+          </form>
+        </section>
+
+        <section class="block">
+          <div class="block-head">
+            <h2>最近连接</h2>
+          </div>
+          <div id="recent-list" class="recent"></div>
+        </section>
+
+        <section class="block">
+          <div class="block-head">
+            <h2>局域网发现</h2>
+            <button id="lan-scan-btn" type="button" class="btn ghost sm">搜索设备</button>
+          </div>
+          <form id="lan-form" class="lan-form" autocomplete="off">
+            <label class="field">
+              <span>被控端 IP</span>
+              <input id="lan-ip" placeholder="192.168.1.20" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span>验证码</span>
+              <input id="lan-pin" placeholder="6 位数字" spellcheck="false" maxlength="6" />
+            </label>
+            <button id="lan-connect-btn" type="submit" class="btn">局域网连接</button>
+          </form>
+          <p id="lan-error" class="error"></p>
+          <ul id="lan-list" class="lan-list"></ul>
+        </section>
+      </section>
+
+      <aside class="side-col">
+        <section class="side-card">
+          <h3>本机主控</h3>
+          <div class="id-row">
+            <input id="device-id" class="mono" readonly />
+            <button id="copy-id" type="button" class="btn ghost sm">复制</button>
+          </div>
+          <p class="hint">把 ID 与 PIN 一起发给对方，对方即可发起连接。</p>
+        </section>
+
+        <section class="side-card">
+          <h3>中转节点</h3>
+          <label class="field">
+            <span>当前使用</span>
             <select id="node-select"></select>
           </label>
-
-          <label>
-            <span>本机主控 ID</span>
-            <div class="id-row">
-              <input id="device-id" class="mono" readonly />
-              <button id="copy-id" type="button" class="tb-btn">复制</button>
-            </div>
-          </label>
-
-          <label>
-            <span>对端设备 ID（被控端）</span>
-            <input id="peer" placeholder="输入被控端 ID 即可连接" spellcheck="false" />
-          </label>
-
-          <details id="adv">
-            <summary>高级选项</summary>
-            <label>
-              <span>帧率</span>
-              <input id="fps" type="number" value="30" min="1" max="60" />
-            </label>
-            <label>
-              <span>STUN/TURN（可选，逗号分隔）</span>
-              <input id="ice" placeholder="默认内置；一般无需填写" spellcheck="false" />
-            </label>
+          <details class="mini-details">
+            <summary>管理节点</summary>
+            <ul id="node-list" class="lan-list"></ul>
+            <form id="node-form" autocomplete="off">
+              <label class="field">
+                <span>名称</span>
+                <input id="node-name" placeholder="如：上海节点" spellcheck="false" />
+              </label>
+              <label class="field">
+                <span>地址</span>
+                <input id="node-url" placeholder="wss://host/ws" spellcheck="false" />
+              </label>
+              <button id="node-add-btn" type="submit" class="btn ghost sm">添加节点</button>
+              <p id="node-error" class="error"></p>
+            </form>
           </details>
+        </section>
 
-          <button id="connect-btn" type="submit">连接</button>
-          <p id="connect-error" class="error"></p>
-        </form>
-      </section>
-
-      <section class="card">
-        <h2>局域网直连</h2>
-        <p class="sub">同一局域网内免授权直连（验证码在被控端托盘图标上查看）</p>
-
-        <form id="lan-form" autocomplete="off">
-          <label>
-            <span>被控端 IP</span>
-            <input id="lan-ip" placeholder="如 192.168.1.20" spellcheck="false" />
-          </label>
-          <label>
-            <span>验证码（6 位）</span>
-            <input id="lan-pin" placeholder="被控端托盘提示中的验证码" spellcheck="false" maxlength="6" />
-          </label>
-          <div class="id-row">
-            <button id="lan-connect-btn" type="submit">局域网连接</button>
-            <button id="lan-scan-btn" type="button" class="tb-btn">搜索设备</button>
-          </div>
-          <p id="lan-error" class="error"></p>
-        </form>
-        <ul id="lan-list" class="lan-list"></ul>
-      </section>
-
-      <section class="card">
-        <h2>中转节点管理</h2>
-        <p class="sub">默认节点内置；可自行添加新节点并切换使用</p>
-        <ul id="node-list" class="lan-list"></ul>
-        <form id="node-form" autocomplete="off">
-          <label>
-            <span>节点名称</span>
-            <input id="node-name" placeholder="如：上海节点" spellcheck="false" />
-          </label>
-          <label>
-            <span>节点地址</span>
-            <input id="node-url" placeholder="wss://host/ws" spellcheck="false" />
-          </label>
-          <button id="node-add-btn" type="submit" class="tb-btn">添加节点</button>
-          <p id="node-error" class="error"></p>
-        </form>
-      </section>
-
-      <section class="card">
-        <h2>接入与 SSH</h2>
-        <p class="sub">服务端授权一键安装被控端，并为命令行 ssh 生成配置</p>
-
-        <label>
-          <span>服务器</span>
-          <input id="access-server" class="mono" readonly />
-        </label>
-
-        <label>
-          <span>主控端 SSH 公钥（登记后按有效授权下发到被控端）</span>
-          <textarea id="access-pubkey" class="mono" rows="3" readonly spellcheck="false"></textarea>
-        </label>
-        <div class="id-row">
-          <button id="access-copy-pub" type="button" class="tb-btn">复制公钥</button>
-          <button id="access-register-key" type="button" class="tb-btn">登记公钥</button>
-        </div>
-
-        <label>
-          <span>管理员账号</span>
-          <input id="access-admin-user" placeholder="服务端管理员账号" spellcheck="false" />
-        </label>
-        <label>
-          <span>管理员密码（仅存本机）</span>
-          <input id="access-admin-pass" type="password" placeholder="服务端管理员密码" />
-        </label>
-        <div class="id-row">
-          <button id="access-save-admin" type="button" class="tb-btn">保存凭据</button>
-          <button id="access-ssh-config" type="button" class="tb-btn">生成 SSH 配置</button>
-        </div>
-
-        <label>
-          <span>安装令牌</span>
-          <select id="access-ttl">
-            <option value="900">15 分钟</option>
-            <option value="3600" selected>1 小时</option>
-            <option value="86400">24 小时</option>
-          </select>
-        </label>
-        <div class="id-row">
-          <input id="access-note" placeholder="备注（如：办公室 PC）" spellcheck="false" />
-          <button id="access-new-token" type="button" class="tb-btn">生成安装命令</button>
-        </div>
-        <div id="access-cmd-box" hidden>
-          <textarea id="access-cmd" class="mono" rows="2" readonly spellcheck="false"></textarea>
-          <button id="access-copy-cmd" type="button" class="tb-btn">复制命令</button>
-        </div>
-        <p id="access-status" class="hint-line"></p>
-      </section>
+        <section class="side-card">
+          <h3>安全提示</h3>
+          <p class="hint">首次连接会固定对端公钥；如对端重装导致 <span class="mono">pubkey_mismatch</span>，清除对应记录后再连接。</p>
+        </section>
+      </aside>
     </div>
   </main>
 
+  <!-- 接入与 SSH 抽屉 -->
+  <div id="access-drawer" class="drawer" hidden>
+    <div class="drawer-panel" role="dialog" aria-label="接入与 SSH">
+      <header class="drawer-head">
+        <div>
+          <h2>接入与 SSH</h2>
+          <p>服务端授权一键安装被控端，并为命令行 ssh 生成配置。</p>
+        </div>
+        <button id="close-access" type="button" class="icon-btn" aria-label="关闭">×</button>
+      </header>
+
+      <label class="field">
+        <span>服务器</span>
+        <input id="access-server" class="mono" readonly />
+      </label>
+
+      <label class="field">
+        <span>主控端 SSH 公钥（登记后按有效授权下发到被控端）</span>
+        <textarea id="access-pubkey" class="mono" rows="3" readonly spellcheck="false"></textarea>
+      </label>
+      <div class="id-row">
+        <button id="access-copy-pub" type="button" class="btn ghost sm">复制公钥</button>
+        <button id="access-register-key" type="button" class="btn ghost sm">登记公钥</button>
+      </div>
+
+      <div class="grid2">
+        <label class="field">
+          <span>管理员账号</span>
+          <input id="access-admin-user" placeholder="服务端管理员账号" spellcheck="false" />
+        </label>
+        <label class="field">
+          <span>管理员密码（仅存本机）</span>
+          <input id="access-admin-pass" type="password" placeholder="服务端管理员密码" />
+        </label>
+      </div>
+      <div class="id-row">
+        <button id="access-save-admin" type="button" class="btn ghost sm">保存凭据</button>
+        <button id="access-ssh-config" type="button" class="btn ghost sm">生成 SSH 配置</button>
+      </div>
+
+      <label class="field">
+        <span>安装令牌有效期</span>
+        <select id="access-ttl">
+          <option value="900">15 分钟</option>
+          <option value="3600" selected>1 小时</option>
+          <option value="86400">24 小时</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>备注</span>
+        <input id="access-note" placeholder="如：办公室 PC" spellcheck="false" />
+      </label>
+      <button id="access-new-token" type="button" class="btn primary">生成安装命令</button>
+
+      <div id="access-cmd-box" hidden>
+        <textarea id="access-cmd" class="mono" rows="2" readonly spellcheck="false"></textarea>
+        <button id="access-copy-cmd" type="button" class="btn ghost sm">复制命令</button>
+      </div>
+      <p id="access-status" class="hint-line"></p>
+    </div>
+  </div>
+
   <!-- 会话页 -->
   <section id="session-view" hidden>
-    <div id="toolbar" hidden>
-      <label class="tb-field">
-        <span>显示器</span>
-        <select id="monitor-select" disabled>
-          <option value="-1">等待清单…</option>
-        </select>
-      </label>
-      <label class="tb-field">
-        <span>码率</span>
-        <select id="quality-select">
-          <option value="balanced">均衡</option>
-          <option value="low">流畅（低带宽）</option>
-          <option value="high">高清</option>
-          <option value="custom">自定义码率…</option>
-        </select>
-      </label>
-      <label class="tb-field">
-        <span>画质</span>
-        <select id="encode-select">
-          <option value="1">原画（跟随显示器）</option>
-          <option value="1920" selected>1080p（1920）</option>
-          <option value="1600">1600</option>
-          <option value="1280">720p（1280）</option>
-          <option value="960">540p（960）</option>
-        </select>
-      </label>
-      <label class="tb-field">
-        <span>分辨率</span>
-        <select id="res-select">
-          <option value="">不修改</option>
-          <option value="1920x1080">1920×1080</option>
-          <option value="1600x900">1600×900</option>
-          <option value="1366x768">1366×768</option>
-          <option value="1280x720">1280×720</option>
-          <option value="2560x1440">2560×1440</option>
-          <option value="0x0">恢复原始</option>
-        </select>
-      </label>
-      <select id="win-select" class="tb-btn" title="Win 快捷键">
-        <option value="">Win 快捷键</option>
-        <option value="Win">Win 开始菜单</option>
-        <option value="Win+d">Win+D 显示桌面</option>
-        <option value="Win+e">Win+E 资源管理器</option>
-        <option value="Win+r">Win+R 运行</option>
-        <option value="Win+i">Win+I 设置</option>
-        <option value="Win+l">Win+L 锁定</option>
-        <option value="Win+Tab">Win+Tab 任务视图</option>
-        <option value="Alt+Tab">Alt+Tab 切换窗口</option>
-      </select>
-      <button id="refresh-btn" type="button" class="tb-btn">刷新画面</button>
-      <button id="heal-btn" type="button" class="tb-btn">自愈重启</button>
-      <button id="add-virtual-btn" type="button" class="tb-btn">+ 虚拟屏</button>
-      <button id="remove-virtual-btn" type="button" class="tb-btn">删虚拟屏</button>
-      <button id="clip-btn" type="button" class="tb-btn on">剪贴板</button>
-      <button id="shot-btn" type="button" class="tb-btn">截图</button>
-      <button id="lock-btn" type="button" class="tb-btn">锁定</button>
-      <button id="unlock-btn" type="button" class="tb-btn">解锁</button>
-      <button id="restart-btn" type="button" class="tb-btn danger">重启</button>
-      <button id="fullscreen-btn" type="button" class="tb-btn">全屏</button>
-      <button id="file-btn" type="button" class="tb-btn">发送文件</button>
-      <input id="file-input" type="file" hidden />
-      <span id="file-status"></span>
-      <button id="update-btn" type="button" class="tb-btn" hidden>有新版本</button>
-    </div>
     <div id="view-tabs" hidden>
       <div id="view-tab-list">
         <button class="view-tab active" data-view="desktop" type="button">桌面</button>
@@ -219,7 +204,7 @@
         <option value="powershell">PowerShell</option>
         <option value="pwsh">PowerShell 7</option>
       </select>
-      <button id="term-new-btn" type="button" class="tb-btn">+ 终端</button>
+      <button id="term-new-btn" type="button" class="btn ghost sm">+ 终端</button>
     </div>
     <div id="stage">
       <div id="desktop-pane">
@@ -227,6 +212,73 @@
         <p id="hint">等待画面…</p>
       </div>
       <div id="term-panes" hidden></div>
+    </div>
+    <div id="toolbar" hidden>
+      <label class="tb-field" title="选择显示器">
+        <select id="monitor-select" disabled>
+          <option value="-1">等待清单…</option>
+        </select>
+      </label>
+      <label class="tb-field" title="码率模式">
+        <select id="quality-select">
+          <option value="balanced">均衡</option>
+          <option value="low">流畅</option>
+          <option value="high">高清</option>
+          <option value="custom">自定义…</option>
+        </select>
+      </label>
+      <label class="tb-field" title="画质 / 缩放宽度">
+        <select id="encode-select">
+          <option value="1">原画</option>
+          <option value="1920" selected>1080p</option>
+          <option value="1600">1600</option>
+          <option value="1280">720p</option>
+          <option value="960">540p</option>
+        </select>
+      </label>
+      <label class="tb-field" title="修改被控端分辨率">
+        <select id="res-select">
+          <option value="">不修改</option>
+          <option value="1920x1080">1920×1080</option>
+          <option value="1600x900">1600×900</option>
+          <option value="1366x768">1366×768</option>
+          <option value="1280x720">1280×720</option>
+          <option value="2560x1440">2560×1440</option>
+          <option value="0x0">恢复原始</option>
+        </select>
+      </label>
+      <span class="tb-sep"></span>
+      <button id="clip-btn" type="button" class="tb-btn on" title="剪贴板同步">剪贴板</button>
+      <button id="shot-btn" type="button" class="tb-btn" title="保存截图">截图</button>
+      <button id="file-btn" type="button" class="tb-btn" title="发送文件到被控端">发送文件</button>
+      <input id="file-input" type="file" hidden />
+      <span id="file-status"></span>
+      <span class="tb-sep"></span>
+      <button id="fullscreen-btn" type="button" class="tb-btn" title="切换全屏">全屏</button>
+      <details class="tb-more">
+        <summary title="更多操作">更多</summary>
+        <div class="tb-menu">
+          <select id="win-select" title="发送 Win 快捷键">
+            <option value="">Win 快捷键</option>
+            <option value="Win">Win 开始菜单</option>
+            <option value="Win+d">Win+D 显示桌面</option>
+            <option value="Win+e">Win+E 资源管理器</option>
+            <option value="Win+r">Win+R 运行</option>
+            <option value="Win+i">Win+I 设置</option>
+            <option value="Win+l">Win+L 锁定</option>
+            <option value="Win+Tab">Win+Tab 任务视图</option>
+            <option value="Alt+Tab">Alt+Tab 切换窗口</option>
+          </select>
+          <button id="refresh-btn" type="button" class="menu-btn" title="刷新画面">刷新画面</button>
+          <button id="heal-btn" type="button" class="menu-btn" title="自愈重启被控端">自愈重启</button>
+          <button id="add-virtual-btn" type="button" class="menu-btn" title="新增虚拟屏">新增虚拟屏</button>
+          <button id="remove-virtual-btn" type="button" class="menu-btn" title="删除当前虚拟屏">删除虚拟屏</button>
+          <button id="lock-btn" type="button" class="menu-btn" title="锁定被控端">锁定被控端</button>
+          <button id="unlock-btn" type="button" class="menu-btn" title="解锁被控端">解锁被控端</button>
+          <button id="restart-btn" type="button" class="menu-btn danger" title="重启被控端">重启被控端</button>
+          <button id="update-btn" type="button" class="menu-btn" hidden>有新版本</button>
+        </div>
+      </details>
     </div>
     <footer id="statusbar">
       <span id="status-text">连接中…</span>
@@ -240,5 +292,61 @@
   <script src="vendor/xterm/xterm.js"></script>
   <script src="vendor/xterm/addon-fit.js"></script>
   <script src="app.js"></script>
+  <script>
+    // 连接页的轻交互：接入抽屉 + 最近连接记录
+    (function () {
+      const $ = (id) => document.getElementById(id);
+      const drawer = $('access-drawer');
+      const open = () => { if (drawer) drawer.hidden = false; };
+      const close = () => { if (drawer) drawer.hidden = true; };
+      $('open-access')?.addEventListener('click', open);
+      $('close-access')?.addEventListener('click', close);
+      drawer?.addEventListener('click', (e) => { if (e.target === drawer) close(); });
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+
+      const KEY = 'rb.recent';
+      const list = $('recent-list');
+      const empty = $('recent-empty');
+      const read = () => {
+        try { const v = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(v) ? v : []; }
+        catch (_) { return []; }
+      };
+      const render = () => {
+        if (!list) return;
+        const items = read();
+        list.innerHTML = '';
+        if (empty) empty.hidden = items.length > 0;
+        for (const id of items) {
+          const card = document.createElement('button');
+          card.type = 'button';
+          card.className = 'recent-item';
+          const ico = document.createElement('span');
+          ico.className = 'recent-ico';
+          ico.textContent = '▣';
+          const val = document.createElement('span');
+          val.className = 'recent-id mono';
+          val.textContent = id;
+          const go = document.createElement('span');
+          go.className = 'recent-go';
+          go.textContent = '连接';
+          card.append(ico, val, go);
+          card.addEventListener('click', () => {
+            $('peer').value = id;
+            $('connect-form').requestSubmit();
+          });
+          list.appendChild(card);
+        }
+      };
+      $('connect-form')?.addEventListener('submit', () => {
+        const id = $('peer').value.trim();
+        if (!id) return;
+        const items = read().filter((x) => x !== id);
+        items.unshift(id);
+        localStorage.setItem(KEY, JSON.stringify(items.slice(0, 6)));
+        render();
+      });
+      render();
+    })();
+  </script>
 </body>
 </html>

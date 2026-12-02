@@ -186,11 +186,12 @@ function renderLink() {
   if (!p) {
     el.textContent = '';
     el.title = '';
+    el.dataset.kind = '';
     return;
   }
   const label = p.kind === 'lan' ? '局域网直连' : p.kind === 'relay' ? '中转' : '直连';
-  const mark = p.kind === 'lan' ? '🟢' : p.kind === 'relay' ? '🟡' : '🔵';
-  el.textContent = `${mark} ${label} · ${Math.round(p.rtt_ms || 0)}ms`;
+  el.dataset.kind = p.kind || '';
+  el.textContent = `${label} · ${Math.round(p.rtt_ms || 0)}ms`;
   el.title = p.detail || '';
 }
 
@@ -1319,7 +1320,7 @@ async function termOpenTab(shell) {
     fontSize: 13,
     fontFamily: 'Consolas, "Cascadia Mono", "Microsoft YaHei Mono", monospace',
     scrollback: 5000,
-    theme: { background: '#0b0e14', foreground: '#d7dce5', cursor: '#7ab8ff' },
+    theme: { background: '#0b0e14', foreground: '#d7dce5', cursor: '#2dd4bf' },
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
