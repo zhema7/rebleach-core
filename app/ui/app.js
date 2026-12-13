@@ -174,6 +174,7 @@ async function boot() {
   bindCtl();
   bindAccess();
   await bindTerm();
+  await bindAi();
   startFpsMeter();
   await initCtl();
   await initAccess();
@@ -563,6 +564,7 @@ function enterSession(args) {
 
   termReset();
   $('toolbar').hidden = false;
+  aiResetForSession();
   const sel = $('monitor-select');
   sel.innerHTML = '<option value="-1">等待清单…</option>';
   sel.disabled = true;
@@ -614,6 +616,7 @@ async function leaveSession() {
   state.buttons.clear();
   state.dragging = false;
   termReset();
+  aiResetForSession();
   $('peer').focus();
   $('peer').select();
 }
@@ -1252,6 +1255,296 @@ async function onFilePicked() {
     state.sendingFile = false;
     $('file-btn').disabled = false;
     setTimeout(() => { $('file-status').textContent = ''; }, 5000);
+  }
+}
+
+// ============================================================
+// 远程智能体：设置、任务时间线、审批与 MCP 配置
+// ============================================================
+const aiState = {
+  taskId: null,
+  running: false,
+  eventsSeen: 0,
+  pollTimer: null,
+  settings: null,
+  renderedApprovals: new Set(),
+};
+
+async function bindAi() {
+  $('ai-toggle-btn').addEventListener('click', () => aiSetOpen($('ai-panel').hidden));
+  $('ai-close').addEventListener('click', () => aiSetOpen(false));
+  $('ai-save-settings').addEventListener('click', aiSaveSettings);
+  $('ai-task-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    await aiStartTask();
+  });
+  $('ai-stop').addEventListener('click', async () => {
+    await invoke('ai_stop').catch(() => {});
+    $('ai-error').textContent = '已请求停止，正在等待当前操作结束…';
+  });
+  $('ai-mcp-config').addEventListener('click', async () => {
+    try {
+      const cfg = await invoke('ai_mcp_config');
+      const box = $('ai-mcp-json');
+      box.value = JSON.stringify(cfg.config || cfg, null, 2);
+      box.hidden = false;
+      await copyText(box.value);
+      $('ai-error').textContent = '配置已生成并复制；请粘贴到 Trae 的 MCP 配置中。';
+    } catch (err) {
+      $('ai-error').textContent = String(err);
+    }
+  });
+  await listen('ai-event', (ev) => {
+    const e = ev.payload || {};
+    if (aiState.taskId && e.task_id && e.task_id !== aiState.taskId) return;
+    aiRenderLiveEvent(e);
+    if (e.kind === 'task_done' || e.kind === 'task_error') aiSetRunning(false);
+  });
+  try {
+    aiState.settings = await invoke('ai_get_settings');
+    aiFillSettings(aiState.settings);
+  } catch (err) {
+    webLog('warn', '读取智能体设置失败: ' + err);
+  }
+  aiState.pollTimer = setInterval(aiPoll, 1200);
+}
+
+function aiSetOpen(open) {
+  $('ai-panel').hidden = !open;
+  $('ai-toggle-btn').classList.toggle('active', open);
+  if (open) {
+    $('ai-device').textContent = state.ctl?.id ? `主控 ${state.ctl.id}` : '复用当前加密会话';
+    aiPoll();
+  }
+}
+
+function aiFillSettings(s) {
+  if (!s) return;
+  $('ai-base-url').value = s.base_url || '';
+  $('ai-model').value = s.model || '';
+  $('ai-api-key').value = s.api_key || '';
+  $('ai-mode').value = s.permission_mode || 'high_risk_confirm';
+  $('ai-max-steps').value = s.max_steps || 25;
+  $('ai-vision').checked = s.vision !== false && s.send_screenshots !== false;
+}
+
+function aiReadSettings() {
+  return {
+    base_url: $('ai-base-url').value.trim(),
+    model: $('ai-model').value.trim(),
+    api_key: $('ai-api-key').value,
+    permission_mode: $('ai-mode').value,
+    max_steps: Math.max(1, Math.min(40, Number($('ai-max-steps').value) || 25)),
+    vision: $('ai-vision').checked,
+    send_screenshots: $('ai-vision').checked,
+  };
+}
+
+async function aiSaveSettings() {
+  try {
+    const s = aiReadSettings();
+    await invoke('ai_save_settings', { settings: s });
+    aiState.settings = s;
+    $('ai-error').textContent = '设置已保存到本机。';
+  } catch (err) {
+    $('ai-error').textContent = '保存失败：' + err;
+  }
+}
+
+function aiResetForSession() {
+  aiState.taskId = null;
+  aiState.running = false;
+  aiState.eventsSeen = 0;
+  aiState.renderedApprovals.clear();
+  $('ai-timeline').innerHTML = '<p class="ai-empty">可开始新任务；历史审计保存在本机 agent-audit.jsonl。</p>';
+  $('ai-approvals').hidden = true;
+  $('ai-approvals').innerHTML = '';
+  $('ai-error').textContent = '';
+  aiSetRunning(false);
+}
+
+function aiSetRunning(running) {
+  aiState.running = running;
+  $('ai-start').disabled = running;
+  $('ai-stop').disabled = !running;
+}
+
+async function aiStartTask() {
+  if (!state.active) {
+    $('ai-error').textContent = '请先连接被控设备。';
+    return;
+  }
+  const goal = $('ai-goal').value.trim();
+  if (!goal) {
+    $('ai-error').textContent = '请输入要完成的任务。';
+    return;
+  }
+  $('ai-error').textContent = '';
+  try {
+    await invoke('ai_save_settings', { settings: aiReadSettings() });
+    const taskId = await invoke('ai_run_task', { goal });
+    aiState.taskId = taskId;
+    aiState.eventsSeen = 0;
+    aiState.renderedApprovals.clear();
+    $('ai-timeline').innerHTML = '';
+    aiSetRunning(true);
+    appendAiEvent({ kind: 'task_started', text: goal });
+    $('ai-goal').value = '';
+    aiPoll();
+  } catch (err) {
+    $('ai-error').textContent = String(err);
+    aiSetRunning(false);
+  }
+}
+
+async function aiPoll() {
+  if (!$('ai-panel') || $('ai-panel').hidden) return;
+  try {
+    const page = await invoke('ai_events', { after: aiState.eventsSeen });
+    aiState.eventsSeen = page.next || aiState.eventsSeen;
+    for (const e of page.events || []) {
+      if (e.task_id && e.task_id !== aiState.taskId && e.task_id !== 'mcp-external') continue;
+      aiRenderStoredEvent(e);
+      if (e.kind === 'task_done' || e.kind === 'task_error') aiSetRunning(false);
+    }
+    const approvals = await invoke('ai_approvals');
+    aiRenderApprovals(approvals || []);
+  } catch (_) {
+    // 主控启动早期不打扰用户。
+  }
+}
+
+function aiRenderLiveEvent(e) {
+  if (e.kind === 'approval_request') {
+    aiPoll();
+    return;
+  }
+  if (e.kind === 'task_done' || e.kind === 'task_error') {
+    appendAiEvent({ kind: e.kind, text: e.text || e.summary || '任务结束' });
+  }
+}
+
+function aiRenderStoredEvent(e) {
+  const d = e.data || {};
+  if (e.kind === 'approval_request') {
+    aiPoll();
+  } else if (e.kind === 'tool_call') {
+    appendAiEvent({ kind: 'tool_call', name: d.name, args: d.args });
+  } else if (e.kind === 'tool_result') {
+    appendAiEvent({
+      kind: 'tool_result',
+      name: d.name,
+      ok: d.ok,
+      text: d.ok === false ? (d.result?.error || '工具执行失败') : '',
+      result: d.result,
+    });
+  } else if (e.kind === 'assistant') {
+    appendAiEvent({ kind: 'assistant', text: d.text });
+  } else if (e.kind === 'task_done') {
+    appendAiEvent({ kind: 'task_done', text: d.summary || '任务完成' });
+  } else if (e.kind === 'task_error') {
+    appendAiEvent({ kind: 'task_error', text: d.error || '任务失败' });
+  } else if (e.kind === 'model_request') {
+    appendAiEvent({ kind: 'model_request', text: `第 ${d.step || '?'} 步：等待模型响应…`, quiet: true });
+  }
+}
+
+function appendAiEvent(e) {
+  const box = $('ai-timeline');
+  const empty = box.querySelector('.ai-empty');
+  if (empty) empty.remove();
+  const card = document.createElement('div');
+  const ok = e.kind !== 'task_error' && e.ok !== false;
+  card.className = `ai-event ${e.kind === 'tool_call' ? 'tool' : ok ? 'ok' : 'err'}`;
+  const label = document.createElement('div');
+  label.className = 'ai-kind';
+  label.textContent = ({
+    task_started: '任务',
+    model_request: '模型',
+    assistant: '模型说明',
+    tool_call: `调用 ${e.name || ''}`,
+    tool_result: `结果 ${e.name || ''}`,
+    task_done: '已结束',
+    task_error: '错误',
+  })[e.kind] || e.kind;
+  card.appendChild(label);
+  if (e.text) {
+    const text = document.createElement('div');
+    text.className = 'ai-text';
+    text.textContent = e.text;
+    card.appendChild(text);
+  }
+  if (e.args && Object.keys(e.args).length) {
+    const pre = document.createElement('pre');
+    pre.textContent = JSON.stringify(e.args, null, 2);
+    card.appendChild(pre);
+  }
+  if (e.result && e.kind === 'tool_result') {
+    const output = e.result.output || (e.ok === false ? '' : JSON.stringify(e.result, null, 2));
+    if (output) {
+      const pre = document.createElement('pre');
+      pre.textContent = output;
+      card.appendChild(pre);
+    }
+  }
+  box.appendChild(card);
+  while (box.children.length > 120) box.firstElementChild.remove();
+  box.scrollTop = box.scrollHeight;
+}
+
+function aiRenderApprovals(list) {
+  const box = $('ai-approvals');
+  const activeIds = new Set(list.map((r) => r.id));
+  for (const id of [...aiState.renderedApprovals]) {
+    if (!activeIds.has(id)) {
+      document.getElementById(`approval-${id}`)?.remove();
+      aiState.renderedApprovals.delete(id);
+    }
+  }
+  box.hidden = list.length === 0;
+  for (const req of list) {
+    if (aiState.renderedApprovals.has(req.id)) continue;
+    aiState.renderedApprovals.add(req.id);
+    const card = document.createElement('div');
+    card.className = 'ai-approval';
+    card.id = `approval-${req.id}`;
+    const title = document.createElement('b');
+    title.textContent = `${req.risk === 'high' ? '高风险操作' : '变更确认'} · ${req.tool}`;
+    const summary = document.createElement('p');
+    summary.textContent = req.summary || '';
+    const row = document.createElement('div');
+    row.className = 'ai-row';
+    const allow = document.createElement('button');
+    allow.className = 'btn primary sm';
+    allow.textContent = '允许一次';
+    const remember = document.createElement('button');
+    remember.className = 'btn ghost sm';
+    remember.textContent = req.tool === 'rb_exec' ? '命令不记住' : '本任务允许同类';
+    remember.disabled = req.tool === 'rb_exec';
+    remember.title = req.tool === 'rb_exec' ? '命令执行必须逐条确认，不能按工具名记住。' : '仅当前任务内记住该工具';
+    const deny = document.createElement('button');
+    deny.className = 'btn danger sm';
+    deny.textContent = '拒绝';
+    const decide = async (approved, rememberFlag) => {
+      allow.disabled = remember.disabled = deny.disabled = true;
+      try {
+        await invoke('ai_decide', {
+          decision: { id: req.id, approved, remember: rememberFlag },
+        });
+        card.remove();
+        aiState.renderedApprovals.delete(req.id);
+        aiPoll();
+      } catch (err) {
+        $('ai-error').textContent = String(err);
+        allow.disabled = remember.disabled = deny.disabled = false;
+      }
+    };
+    allow.addEventListener('click', () => decide(true, false));
+    remember.addEventListener('click', () => decide(true, true));
+    deny.addEventListener('click', () => decide(false, false));
+    row.append(allow, remember, deny);
+    card.append(title, summary, row);
+    box.appendChild(card);
   }
 }
 

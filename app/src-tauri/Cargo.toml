@@ -26,11 +26,12 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-updater = "2"
 # 更新请求走 https 自建服务器（自签 CA），需要给插件的 reqwest 注入内置根证书
 # 同时避开 aws-lc-rs（Windows 需 cmake/nasm），统一用 ring
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "blocking"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
 parking_lot = "0.12"
 tracing = "0.1"
@@ -47,6 +48,9 @@ arboard = "3"
 sysinfo = "0.33"
 winreg = "0.56"
 base64 = "0.22"
+openh264 = "0.8"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+uuid = { version = "1", features = ["v4"] }
 
 # 被控端 Windows 服务化：SCM 注册 + 服务控制分发（仅 agent feature 用到）
 windows-service = "0.8"

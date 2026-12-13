@@ -61,6 +61,12 @@ fn data_dir() -> PathBuf {
         .join("rebleach-controller")
 }
 
+pub fn config_dir() -> Result<PathBuf, String> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    Ok(dir)
+}
+
 pub fn config_path() -> PathBuf {
     data_dir().join("config.json")
 }

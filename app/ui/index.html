@@ -249,6 +249,7 @@
       </label>
       <span class="tb-sep"></span>
       <button id="clip-btn" type="button" class="tb-btn on" title="剪贴板同步">剪贴板</button>
+      <button id="ai-toggle-btn" type="button" class="tb-btn" title="用自然语言让智能体操作当前设备">智能体</button>
       <button id="shot-btn" type="button" class="tb-btn" title="保存截图">截图</button>
       <button id="file-btn" type="button" class="tb-btn" title="发送文件到被控端">发送文件</button>
       <input id="file-input" type="file" hidden />
@@ -280,6 +281,63 @@
         </div>
       </details>
     </div>
+    <aside id="ai-panel" hidden aria-label="智能体远程操作">
+      <header class="ai-head">
+        <div>
+          <b>远程智能体</b>
+          <span id="ai-device" class="ai-sub">复用当前加密会话</span>
+        </div>
+        <button id="ai-close" type="button" class="icon-btn" aria-label="收起智能体">×</button>
+      </header>
+
+      <section class="ai-settings">
+        <div class="ai-row">
+          <label class="field grow"><span>权限</span>
+            <select id="ai-mode">
+              <option value="full_auto">全自动（不逐步确认）</option>
+              <option value="high_risk_confirm" selected>仅高风险确认</option>
+              <option value="every_step_confirm">所有变更逐步确认</option>
+            </select>
+          </label>
+          <button id="ai-save-settings" type="button" class="btn ghost sm">保存设置</button>
+        </div>
+        <details class="mini-details">
+          <summary>模型与 MCP 设置</summary>
+          <label class="field"><span>OpenAI 兼容 Base URL</span>
+            <input id="ai-base-url" placeholder="http://127.0.0.1:11434/v1" spellcheck="false" />
+          </label>
+          <label class="field"><span>模型名称</span>
+            <input id="ai-model" placeholder="支持视觉与 tool calling 的模型" spellcheck="false" />
+          </label>
+          <label class="field"><span>API Key（本地明文保存）</span>
+            <input id="ai-api-key" type="password" placeholder="本地模型可留空" autocomplete="off" />
+          </label>
+          <label class="field"><span>最大步数</span>
+            <input id="ai-max-steps" type="number" min="1" max="40" value="25" />
+          </label>
+          <label class="ai-check"><input id="ai-vision" type="checkbox" checked /> 发送截图（需要视觉模型）</label>
+          <div class="id-row">
+            <button id="ai-mcp-config" type="button" class="btn ghost sm">生成 Trae MCP 配置</button>
+          </div>
+          <textarea id="ai-mcp-json" class="mono" rows="7" readonly spellcheck="false" hidden></textarea>
+          <p class="hint">MCP 可让 Trae 等外部智能体调用同一被控会话；审批仍在此面板完成。需保持 Rebleach 主控端运行。</p>
+        </details>
+      </section>
+
+      <div id="ai-approvals" class="ai-approvals" hidden></div>
+      <div id="ai-timeline" class="ai-timeline" aria-live="polite">
+        <p class="ai-empty">例如：打开浏览器并搜索…<br />智能体操作前会按权限请求确认；遇到登录、验证码或付款会停下。</p>
+      </div>
+
+      <form id="ai-task-form" class="ai-compose">
+        <textarea id="ai-goal" rows="3" placeholder="描述要在被控端完成的任务…"></textarea>
+        <div class="ai-row">
+          <button id="ai-start" type="submit" class="btn primary sm">开始任务</button>
+          <button id="ai-stop" type="button" class="btn danger sm" disabled>停止智能体</button>
+        </div>
+        <p id="ai-error" class="error"></p>
+      </form>
+    </aside>
     <footer id="statusbar">
       <span id="status-text">连接中…</span>
       <span id="link-info" title=""></span>

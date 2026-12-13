@@ -1,7 +1,7 @@
 // 主控端应用：WebView UI + WebRTC 会话 + 本地媒体 WebSocket 推流
 // 前端：WebView2 + WebCodecs 硬解 H.264 + 键鼠回传
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use axum::Router;
 use axum::extract::State as AxumState;
@@ -20,6 +20,8 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, error, info, warn};
 
 use crate::ctlcfg::{self, CtlConfig};
+use crate::ai::tools::{AgentSession, FrameInfo, ObservedFrame, TermOutput, TermRegistry};
+use crate::ai::vision::FrameCache;
 use crate::lan::{self, LanDevice};
 use crate::{parse_internal_ca, updater_url_from_server};
 
@@ -60,18 +62,263 @@ struct SessionHandle {
     input_tx: mpsc::UnboundedSender<ControlMsg>,
     /// 本机剪贴板轮询任务（断开时 abort）
     clip_task: tokio::task::JoinHandle<()>,
+    peer_id: String,
+    frame_cache: FrameCache,
+    term_registry: TermRegistry,
+    term_buffers: Arc<parking_lot::Mutex<std::collections::HashMap<u16, String>>>,
+    next_agent_sid: AtomicU16,
+    monitors: Arc<parking_lot::Mutex<Vec<rebleach_client::protocol::MonitorDesc>>>,
+    clipboard: Arc<parking_lot::Mutex<Option<String>>>,
+}
+
+#[derive(Clone)]
+pub struct ControllerSession {
+    shared: Arc<parking_lot::Mutex<Option<Arc<SessionHandle>>>>,
+}
+
+impl ControllerSession {
+    pub fn new(shared: Arc<parking_lot::Mutex<Option<Arc<SessionHandle>>>>) -> Self {
+        Self { shared }
+    }
+
+    fn handle(&self) -> Result<Arc<SessionHandle>, String> {
+        self.shared.lock().clone().ok_or_else(|| "当前没有已连接的被控设备，请先在主控端建立远程会话".into())
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentSession for ControllerSession {
+    fn peer_id(&self) -> Option<String> {
+        self.shared.lock().as_ref().map(|h| h.peer_id.clone())
+    }
+
+    fn connected(&self) -> bool {
+        self.shared.lock().is_some()
+    }
+
+    fn monitors(&self) -> Vec<rebleach_client::protocol::MonitorDesc> {
+        self.shared.lock().as_ref().map(|h| h.monitors.lock().clone()).unwrap_or_default()
+    }
+
+    fn last_frame(&self) -> Option<FrameInfo> {
+        self.shared.lock().as_ref().and_then(|h| h.frame_cache.info())
+    }
+
+    async fn send_control(&self, msg: ControlMsg) -> Result<(), String> {
+        let h = self.handle()?;
+        if matches!(
+            msg,
+            ControlMsg::MouseMove { .. }
+                | ControlMsg::MouseDown { .. }
+                | ControlMsg::MouseUp { .. }
+                | ControlMsg::Wheel { .. }
+                | ControlMsg::KeyDown { .. }
+                | ControlMsg::KeyUp { .. }
+                | ControlMsg::Clipboard { .. }
+        ) {
+            h.frame_cache.mark_action();
+        }
+        h.input_tx.send(msg).map_err(|e| format!("远控通道已断开: {e}"))
+    }
+
+    async fn request_keyframe(&self) -> Result<(), String> {
+        self.send_control(ControlMsg::RequestKeyframe).await
+    }
+
+    async fn screenshot(&self, max_width: u32) -> Result<ObservedFrame, String> {
+        let h = self.handle()?;
+        h.frame_cache.activate();
+        let session = self.clone();
+        let frame = h.frame_cache
+            .snapshot(max_width, move || {
+                let s = session.clone();
+                async move { s.request_keyframe().await }
+            })
+            .await?;
+        frame.remember_coordinates(&h.frame_cache);
+        Ok(frame)
+    }
+    fn map_screenshot_point(&self, x: u32, y: u32) -> Result<(u32, u32), String> {
+        self.handle()?.frame_cache.map_point(x, y)
+    }
+
+    fn invalidate_visual(&self) {
+        if let Some(h) = self.shared.lock().as_ref() {
+            h.frame_cache.invalidate_coords();
+        }
+    }
+
+    async fn set_clipboard(&self, text: String) -> Result<(), String> {
+        let h = self.handle()?;
+        *h.clipboard.lock() = Some(text.clone());
+        h.input_tx.send(ControlMsg::Clipboard { text }).map_err(|e| e.to_string())
+    }
+
+    fn remote_clipboard(&self) -> Option<String> {
+        self.shared.lock().as_ref().and_then(|h| h.clipboard.lock().clone())
+    }
+
+    async fn exec(&self, command: &str, timeout: std::time::Duration) -> Result<TermOutput, String> {
+        let h = self.handle()?;
+        if !session::term_available() {
+            return Err("当前被控端未建立终端通道；请升级 Agent 或检查连接能力".into());
+        }
+        // 避开前端从 1 开始分配的人工终端 sid。
+        let sid = 0x8000 | (h.next_agent_sid.fetch_add(1, Ordering::Relaxed) & 0x3fff);
+        let mut rx = h.term_registry.subscribe(sid);
+        let _term_lease = TermLease {
+            registry: h.term_registry.clone(),
+            sid,
+            close_on_drop: AtomicBool::new(true),
+        };
+        // 旧会话/超时终端的输出缓冲不能串到新 sid。
+        h.term_buffers.lock().remove(&sid);
+        if !session::term_send(rebleach_client::term::TermMsg::Open {
+            sid,
+            shell: "cmd".into(),
+            cols: 120,
+            rows: 40,
+            cwd: None,
+        }) {
+            return Err("终端通道发送失败".into());
+        }
+        // 等待被控端 TermOpened；不能固定睡眠后立即写入，否则慢机器会丢命令。
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if rx.borrow_and_update().as_ref().is_some_and(|o| o.opened || o.error.is_some()) {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        }).await;
+        if opened.is_err() {
+            let _ = session::term_send(rebleach_client::term::TermMsg::Exit { sid, code: 1 });
+            return Err("等待远程终端打开超时".into());
+        }
+        if let Some(out) = rx.borrow_and_update().clone() {
+            if let Some(e) = out.error {
+                return Err(format!("远程终端打开失败: {e}"));
+            }
+        }
+        let script = format!("@echo off\r\n{command}\r\necho RB_EXIT_CODE=%ERRORLEVEL%\r\nexit\r\n");
+        if !session::term_send(rebleach_client::term::TermMsg::Data {
+            sid,
+            data: script.into_bytes(),
+        }) {
+            return Err("终端命令发送失败".into());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut text = String::new();
+        let mut code = None;
+        loop {
+            if let Some(out) = rx.borrow_and_update().clone() {
+                text = out.text;
+                code = out.code;
+                if out.code.is_some() {
+                    break;
+                }
+            }
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                let _ = session::term_send(rebleach_client::term::TermMsg::Exit { sid, code: 1 });
+                return Ok(TermOutput { text: clean_terminal_output(&text), code, timed_out: true, opened: true, error: None });
+            }
+            match tokio::time::timeout(remain, rx.changed()).await {
+                Err(_) => {
+                    let _ = session::term_send(rebleach_client::term::TermMsg::Exit { sid, code: 1 });
+                    return Ok(TermOutput { text: clean_terminal_output(&text), code, timed_out: true, opened: true, error: None });
+                }
+                Ok(Err(_)) => break,
+                Ok(Ok(())) => {}
+            }
+        }
+        if code.is_none() {
+            code = extract_rb_exit_code(&text);
+        }
+        let _ = session::term_send(rebleach_client::term::TermMsg::Exit { sid, code: code.unwrap_or(0) });
+        Ok(TermOutput { text: clean_terminal_output(&text), code, timed_out: false, opened: true, error: None })
+    }
+}
+
+struct TermLease {
+    registry: TermRegistry,
+    sid: u16,
+    close_on_drop: AtomicBool,
+}
+
+impl Drop for TermLease {
+    fn drop(&mut self) {
+        if self.close_on_drop.load(Ordering::Relaxed) {
+            let _ = session::term_send(rebleach_client::term::TermMsg::Exit {
+                sid: self.sid,
+                code: 1,
+            });
+        }
+        self.registry.release(self.sid);
+    }
+}
+
+fn clean_terminal_output(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() { i += 1; }
+                continue;
+            }
+            if i < bytes.len() { i += 1; }
+            continue;
+        }
+        if bytes[i] == b'\r' || bytes[i] == 0x08 {
+            i += 1;
+            continue;
+        }
+        // 按 UTF-8 字符复制，避免中文被逐字节截断。
+        let ch = raw[i..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.lines()
+        .filter(|line| {
+            let t = line.trim();
+            !t.is_empty()
+                && !t.starts_with("Microsoft Windows")
+                && !t.starts_with("(c) Microsoft")
+                && !t.eq_ignore_ascii_case("Microsoft Corporation. All rights reserved.")
+                && !t.starts_with("RB_EXIT_CODE=")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn extract_rb_exit_code(raw: &str) -> Option<i32> {
+    raw.lines().rev().find_map(|line| {
+        line.trim().strip_prefix("RB_EXIT_CODE=")?.trim().parse().ok()
+    })
 }
 
 struct AppState {
     hub: Arc<MediaHub>,
     media_port: u16,
-    session: Mutex<Option<SessionHandle>>,
+    session: Arc<parking_lot::Mutex<Option<Arc<SessionHandle>>>>,
     /// 更新清单端点（connect 时从信令服务器地址派生）
     updater_url: Mutex<Option<String>>,
     /// 主控端配置（本机 ID + 中转节点列表）
     ctl_cfg: Mutex<CtlConfig>,
     /// 主控端剪贴板同步开关（工具栏一键关闭，避免敏感内容外泄）
     clip_enabled: Arc<AtomicBool>,
+    ai: crate::ai::AgentRuntime,
+    agent_session: ControllerSession,
+    ai_settings: Arc<parking_lot::Mutex<crate::ai::AiSettings>>,
 }
 
 // ============================================================
@@ -173,11 +420,18 @@ async fn connect(
         return Err("设备 ID 不能为空".into());
     }
     let role = protocol::role_from_str(&args.role);
+    let peer_id = if role == Role::Controller {
+        args.peer.clone().unwrap_or_else(|| "unknown".into())
+    } else {
+        args.id.clone()
+    };
 
     // 结束旧会话
+    state.ai.reset_connection();
     if let Some(h) = state.session.lock().take() {
         h.task.abort();
         h.clip_task.abort();
+        h.frame_cache.reset();
     }
     #[cfg(windows)]
     crate::win_key_hook::stop();
@@ -191,11 +445,24 @@ async fn connect(
     let app_sink = app.clone();
     let clip_sink = clip_last.clone();
     let clip_on = state.clip_enabled.clone();
+    let frame_cache = crate::ai::vision::FrameCache::new();
+    let cache_for_sink = frame_cache.clone();
+    let monitors = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let monitors_for_sink = monitors.clone();
+    let clipboard = Arc::new(parking_lot::Mutex::new(None));
+    let clipboard_for_sink = clipboard.clone();
+    let ai_for_sink = state.ai.clone();
+    let term_registry = TermRegistry::default();
+    let term_registry_for_sink = term_registry.clone();
+    let term_buffers: Arc<parking_lot::Mutex<std::collections::HashMap<u16, String>>> =
+        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+    let term_buffers_for_sink = term_buffers.clone();
     let sink: EventSink = Arc::new(move |ev| match ev {
         SessionEvent::Status(s) => {
             let _ = app_sink.emit("status", s);
         }
         SessionEvent::Video { key, mut data } => {
+            cache_for_sink.on_video(key, &data);
             // 前端包格式 [1B key][Annex-B]：session 已剥掉 key 字节，这里补回
             let mut packet = Vec::with_capacity(data.len() + 1);
             packet.push(key as u8);
@@ -203,6 +470,7 @@ async fn connect(
             hub.publish(key, packet);
         }
         SessionEvent::Monitors(list) => {
+            *monitors_for_sink.lock() = list.clone();
             let _ = app_sink.emit("monitors", list);
         }
         SessionEvent::Stats {
@@ -216,6 +484,7 @@ async fn connect(
             );
         }
         SessionEvent::Clipboard(text) => {
+            *clipboard_for_sink.lock() = Some(text.clone());
             *clip_sink.lock() = text.clone();
             if !clip_on.load(Ordering::Relaxed) {
                 return;
@@ -259,21 +528,68 @@ async fn connect(
         }
         SessionEvent::Ended(reason) => {
             // 主控端断线/被驱逐 → 前端自动回主页面（保留上次输入）
+            ai_for_sink.reset_connection();
             let _ = app_sink.emit("session-ended", reason);
         }
         SessionEvent::TermReady => {
             let _ = app_sink.emit("term-ready", ());
         }
         SessionEvent::TermOpened { sid } => {
+            term_registry_for_sink.publish(sid, TermOutput {
+                text: String::new(),
+                code: None,
+                timed_out: false,
+                opened: true,
+                error: None,
+            });
             let _ = app_sink.emit("term-opened", serde_json::json!({ "sid": sid }));
         }
         SessionEvent::TermData { sid, data } => {
+            if !data.is_empty() {
+                let mut buffers = term_buffers_for_sink.lock();
+                let all = buffers.entry(sid).or_default();
+                all.push_str(&data);
+                // 防止失控命令无限占用主控内存；只保留最近 256 KiB。
+                if all.len() > 256 * 1024 {
+                    let skip = all.len() - 256 * 1024;
+                    let mut at = skip;
+                    while at < all.len() && !all.is_char_boundary(at) { at += 1; }
+                    all.drain(..at);
+                }
+                let clean = all
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                term_registry_for_sink.publish(sid, TermOutput {
+                    text: clean,
+                    code: None,
+                    timed_out: false,
+                    opened: true,
+                    error: None,
+                });
+            }
             let _ = app_sink.emit("term-data", serde_json::json!({ "sid": sid, "data": data }));
         }
         SessionEvent::TermExit { sid, code } => {
+            let text = term_buffers_for_sink.lock().get(&sid).cloned().unwrap_or_default();
+            term_registry_for_sink.publish(sid, TermOutput {
+                text,
+                code: Some(code),
+                timed_out: false,
+                opened: true,
+                error: None,
+            });
             let _ = app_sink.emit("term-exit", serde_json::json!({ "sid": sid, "code": code }));
         }
         SessionEvent::TermErr { sid, msg } => {
+            term_registry_for_sink.publish(sid, TermOutput {
+                text: String::new(),
+                code: None,
+                timed_out: false,
+                opened: false,
+                error: Some(msg.clone()),
+            });
             let _ = app_sink.emit("term-err", serde_json::json!({ "sid": sid, "msg": msg }));
         }
     });
@@ -375,19 +691,29 @@ async fn connect(
         }
     });
 
-    state.session.lock().replace(SessionHandle {
+    let peer_id = peer_id;
+    state.session.lock().replace(Arc::new(SessionHandle {
         task,
         input_tx,
         clip_task,
-    });
+        peer_id,
+        frame_cache,
+        term_registry,
+        term_buffers: term_buffers.clone(),
+        next_agent_sid: AtomicU16::new(1),
+        monitors,
+        clipboard,
+    }));
     Ok(())
 }
 
 #[tauri::command]
 fn disconnect(app: AppHandle, state: State<'_, AppState>) {
+    state.ai.reset_connection();
     if let Some(h) = state.session.lock().take() {
         h.task.abort();
         h.clip_task.abort();
+        h.frame_cache.reset();
     }
     #[cfg(windows)]
     crate::win_key_hook::stop();
@@ -402,6 +728,132 @@ fn set_fullscreen(window: tauri::WebviewWindow, on: bool) -> Result<(), String> 
 }
 
 /// 剪贴板同步开关：关闭后不再读写本机剪贴板
+#[tauri::command]
+fn ai_get_settings(state: State<'_, AppState>) -> crate::ai::AiSettings {
+    state.ai_settings.lock().clone()
+}
+
+#[tauri::command]
+fn ai_save_settings(
+    state: State<'_, AppState>,
+    mut settings: crate::ai::AiSettings,
+) -> Result<(), String> {
+    settings.max_steps = settings.max_steps.clamp(1, crate::ai::MAX_AGENT_STEPS);
+    let path = ai_settings_path()?;
+    let json = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())?;
+    *state.ai_settings.lock() = settings;
+    Ok(())
+}
+
+#[tauri::command]
+fn ai_stop(state: State<'_, AppState>) {
+    state.ai.stop_task();
+}
+
+#[tauri::command]
+fn ai_approvals(state: State<'_, AppState>) -> Vec<crate::ai::ApprovalRequest> {
+    state.ai.pending_approvals()
+}
+
+#[tauri::command]
+fn ai_decide(state: State<'_, AppState>, decision: crate::ai::ApprovalDecision) -> Result<(), String> {
+    state.ai.decide(decision)
+}
+
+#[tauri::command]
+fn ai_events(state: State<'_, AppState>, after: Option<usize>) -> serde_json::Value {
+    let (events, next) = state.ai.events_since(after.unwrap_or(0));
+    serde_json::json!({ "events": events, "next": next })
+}
+
+#[tauri::command]
+fn ai_mcp_config() -> Result<serde_json::Value, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "command": exe.to_string_lossy(),
+        "args": ["--mcp-stdio"],
+        "config": {
+            "mcpServers": {
+                "rebleach": {
+                    "command": exe.to_string_lossy(),
+                    "args": ["--mcp-stdio"]
+                }
+            }
+        }
+    }))
+}
+
+#[tauri::command]
+async fn ai_run_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    goal: String,
+) -> Result<String, String> {
+    let goal = goal.trim().to_string();
+    if goal.is_empty() {
+        return Err("任务内容不能为空".into());
+    }
+    let settings = state.ai_settings.lock().clone();
+    let task = state.ai.start_task()?;
+    let runtime = state.ai.clone();
+    let session: Arc<dyn AgentSession> = Arc::new(state.agent_session.clone());
+    let shots_dir = ctlcfg::config_dir()?.join("agent-shots");
+    let app_emit = app.clone();
+    let task_id = task.id.clone();
+    let task_id_for_return = task_id.clone();
+
+    // 立即返回 task id，模型循环在后台执行；UI 通过 ai_events 或事件订阅获取进度。
+    tauri::async_runtime::spawn(async move {
+        let runner = match crate::ai::model::ModelRunner::new(settings) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = app_emit.emit("ai-event", serde_json::json!({
+                    "task_id": task_id.clone(), "kind": "task_error", "text": e
+                }));
+                runtime.finish_task(&task_id);
+                return;
+            }
+        };
+        let rt = runtime.clone();
+        let tid = task_id.clone();
+        let emit_app = app_emit.clone();
+        let emit = move |event: serde_json::Value| {
+            let _ = emit_app.emit("ai-event", event);
+        };
+        match runner.run(rt, session, task, goal, shots_dir, emit).await {
+            Ok(summary) => {
+                runtime.push_event(&tid, "task_done", serde_json::json!({ "summary": summary }));
+                let _ = app_emit.emit("ai-event", serde_json::json!({
+                    "task_id": tid, "kind": "task_done", "text": summary
+                }));
+            }
+            Err(e) => {
+                runtime.push_event(&tid, "task_error", serde_json::json!({ "error": e }));
+                let _ = app_emit.emit("ai-event", serde_json::json!({
+                    "task_id": tid, "kind": "task_error", "text": e
+                }));
+            }
+        }
+        runtime.finish_task(&tid);
+    });
+    Ok(task_id_for_return)
+}
+
+fn ai_settings_path() -> Result<std::path::PathBuf, String> {
+    Ok(ctlcfg::config_dir()?.join("ai-settings.json"))
+}
+
+fn load_ai_settings() -> crate::ai::AiSettings {
+    let Ok(path) = ai_settings_path() else {
+        return crate::ai::AiSettings::default();
+    };
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 fn set_clipboard_enabled(state: State<'_, AppState>, on: bool) {
     state.clip_enabled.store(on, Ordering::Relaxed);
@@ -711,15 +1163,44 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState {
-            hub,
-            media_port: port,
-            session: Mutex::new(None),
-            updater_url: Mutex::new(None),
-            ctl_cfg: Mutex::new(cfg),
-            clip_enabled: Arc::new(AtomicBool::new(true)),
+        .manage({
+            let session = Arc::new(parking_lot::Mutex::new(None));
+            let agent_session = ControllerSession::new(session.clone());
+            AppState {
+                hub,
+                media_port: port,
+                session,
+                updater_url: Mutex::new(None),
+                ctl_cfg: Mutex::new(cfg),
+                clip_enabled: Arc::new(AtomicBool::new(true)),
+                ai: crate::ai::AgentRuntime::default(),
+                agent_session,
+                ai_settings: Arc::new(parking_lot::Mutex::new(load_ai_settings())),
+            }
         })
         .setup(|app| {
+            // 本地 MCP 桥：只监听回环地址，Token 不写入日志。
+            {
+                let handle = app.handle().clone();
+                let state = app.state::<AppState>();
+                let token = crate::ai::bridge::read_or_create_token()?;
+                let bridge_state = crate::ai::bridge::BridgeState {
+                    session: Arc::new(state.agent_session.clone()),
+                    runtime: state.ai.clone(),
+                    settings: state.ai_settings.clone(),
+                    shots_dir: ctlcfg::config_dir()?.join("agent-shots"),
+                    token: token.clone(),
+                    client_id: uuid::Uuid::new_v4().simple().to_string(),
+                };
+                match crate::ai::bridge::start_http(bridge_state) {
+                    Ok(port) => {
+                        let _ = crate::ai::bridge::write_port(port);
+                        info!("智能体 MCP 本地桥已启动: 127.0.0.1:{port}");
+                    }
+                    Err(e) => warn!("智能体 MCP 桥启动失败: {e}"),
+                }
+                let _ = handle;
+            }
             // 托盘：双击进主界面；菜单可打开/退出
             let show = MenuItem::with_id(app, "show", "打开主界面", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
@@ -753,6 +1234,14 @@ pub fn run() {
             install_update,
             set_fullscreen,
             set_clipboard_enabled,
+            ai_get_settings,
+            ai_save_settings,
+            ai_run_task,
+            ai_stop,
+            ai_approvals,
+            ai_decide,
+            ai_events,
+            ai_mcp_config,
             save_screenshot,
             ctl_config,
             ctl_save,

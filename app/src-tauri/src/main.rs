@@ -10,6 +10,8 @@ mod agent_app;
 #[cfg(all(feature = "agent", windows))]
 mod child;
 #[cfg(feature = "controller")]
+mod ai;
+#[cfg(feature = "controller")]
 mod controller;
 #[cfg(all(feature = "controller", windows))]
 mod win_key_hook;
@@ -146,6 +148,24 @@ fn main() {
 
     init_tracing();
     init_tls_provider();
+
+    #[cfg(feature = "controller")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--mcp-stdio") {
+            let port = ai::bridge::read_port().unwrap_or(0);
+            let token = ai::bridge::read_or_create_token().unwrap_or_default();
+            if port == 0 || token.is_empty() {
+                eprintln!("Rebleach 主控端尚未启动，请先打开主控端并连接被控设备。");
+                std::process::exit(2);
+            }
+            if let Err(e) = ai::bridge::run_stdio(port, &token) {
+                eprintln!("MCP 桥接退出: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
 
     // 服务模式分发（仅 agent 构建可用）：
     //   rebleach --service           由 SCM 启动，跑 SYSTEM 常驻 agent

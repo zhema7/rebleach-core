@@ -2702,6 +2702,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4659,9 +4661,12 @@ version = "0.4.2"
 dependencies = [
  "anyhow",
  "arboard",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "futures-util",
+ "image",
+ "openh264",
  "parking_lot",
  "rebleach-client",
  "reqwest",
@@ -4675,6 +4680,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "windows 0.62.2",
  "windows-service",
  "winreg",
@@ -4842,6 +4848,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
