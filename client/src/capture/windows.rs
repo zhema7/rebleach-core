@@ -2,6 +2,7 @@
 // 相比 xcap：会话常驻（只建一次），帧经 ID3D11VideoProcessor 在 GPU 上缩放到编码尺寸，
 // 再拷进常驻 staging 纹理 Map 回读。只回读 1920x1200x4≈9.2MB，且直接拿到 BGRA，
 // 省掉 xcap 每帧新建 staging、全尺寸回读 + 两次 20MB 克隆 + 通道交换的开销。
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -14,10 +15,175 @@ use parking_lot::Mutex;
 /// 然后再启动新的。保证 DDA / GDI / WGC 三种 backend 不会同时跑。
 static ACTIVE_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
-/// DDA 连续重建失败次数：达到阈值后本次进程不再尝试 DDA，直接回退 GDI。
-/// （实测故障时会以每秒数千次的频率重建复制会话，驱动级风暴把整台机器拖死）
-static DDA_FAILS: AtomicU32 = AtomicU32::new(0);
-const DDA_MAX_FAILS: u32 = 2;
+// ============================================================
+// 采集后端降级链状态（P1-1/P1-2/P1-3 修复）
+// ============================================================
+// 1) 顺序可配置：REBLEACH_CAPTURE_ORDER=wgc,dda,gdi（默认即此顺序）
+// 2) 任何一级失败只在「时间窗」内被跳过，窗口过去自动重试，不再是进程级永久跳过
+// 3) 该级稳定出帧后清零失败记录，历史故障不拖累当前会话
+// 4) GDI 兜底运行到退避窗口后由采集线程触发重建，尝试升回 WGC/DDA
+
+/// 某一级后端在滑动时间窗内的失败记录
+struct FailWindow {
+    fails: Mutex<VecDeque<Instant>>,
+    limit: usize,
+    window: Duration,
+}
+
+impl FailWindow {
+    const fn new(limit: usize, window: Duration) -> Self {
+        Self {
+            fails: Mutex::new(VecDeque::new()),
+            limit,
+            window,
+        }
+    }
+
+    /// 窗口内的失败次数（顺带清掉过期记录）
+    fn count(&self) -> usize {
+        let mut f = self.fails.lock();
+        let now = Instant::now();
+        while f
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > self.window)
+        {
+            f.pop_front();
+        }
+        f.len()
+    }
+
+    /// 是否应在本窗口内跳过该级后端
+    fn should_skip(&self) -> bool {
+        self.count() >= self.limit
+    }
+
+    fn record(&self) {
+        let mut f = self.fails.lock();
+        let now = Instant::now();
+        while f
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > self.window)
+        {
+            f.pop_front();
+        }
+        f.push_back(now);
+        // 防御：只保留最近 limit 条，异常抖动不会把队列撑大
+        while f.len() > self.limit {
+            f.pop_front();
+        }
+    }
+
+    fn clear(&self) {
+        self.fails.lock().clear();
+    }
+}
+
+/// DDA 失败窗口：120s 内失败 2 次才跳过（窗口过期后自动再试）。
+/// 旧实现是「一次失败 → 本进程永不再试 DDA」，显卡驱动恢复/锁屏解除后也回不来。
+static DDA_FAILS: FailWindow = FailWindow::new(2, Duration::from_secs(120));
+
+/// WGC 按「显示器 + 时间窗」记忆失败：同一显示器窗口内失败过就跳过，
+/// 避免每次重建都白试一次（IDD/usbmmidd 虚拟屏固定失败）。
+static WGC_FAILS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+const WGC_FAIL_WINDOW: Duration = Duration::from_secs(600);
+
+fn wgc_recently_failed(monitor: &str) -> bool {
+    let mut list = WGC_FAILS.lock();
+    let now = Instant::now();
+    list.retain(|(_, t)| now.duration_since(*t) <= WGC_FAIL_WINDOW);
+    list.iter().any(|(m, _)| m == monitor)
+}
+
+fn wgc_note_failure(monitor: &str) {
+    let mut list = WGC_FAILS.lock();
+    if !list.iter().any(|(m, _)| m == monitor) {
+        list.push((monitor.to_string(), Instant::now()));
+    }
+}
+
+fn wgc_note_success(monitor: &str) {
+    WGC_FAILS.lock().retain(|(m, _)| m != monitor);
+}
+
+/// GDI 兜底起始时刻 + 升回尝试次数（指数退避，升不上去时不至于每 60s 抖动一次）
+static GDI_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+static GDI_UPGRADE_TRIES: AtomicU32 = AtomicU32::new(0);
+
+/// GDI 兜底是否已到「重建一次并尝试升回 WGC/DDA」的时机。
+/// 采集线程每轮轮询（Windows 专属策略，经 capture::upgrade_due 暴露）。
+pub fn upgrade_due() -> bool {
+    let Some(since) = *GDI_SINCE.lock() else {
+        return false;
+    };
+    let backoff = match GDI_UPGRADE_TRIES.load(Ordering::Relaxed) {
+        0 => Duration::from_secs(60),
+        1 => Duration::from_secs(180),
+        2 => Duration::from_secs(300),
+        _ => Duration::from_secs(600),
+    };
+    since.elapsed() >= backoff
+}
+
+fn note_gdi_started() {
+    // 每次落到 GDI 都重置计时；此前已经跑过 GDI 说明这是一次失败的「升回」尝试
+    if GDI_SINCE.lock().replace(Instant::now()).is_some() {
+        GDI_UPGRADE_TRIES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// WGC/DDA 成功：清掉升回状态，下次再降级仍按 60s 起步重试
+fn note_upgraded() {
+    GDI_SINCE.lock().take();
+    GDI_UPGRADE_TRIES.store(0, Ordering::Relaxed);
+}
+
+/// 采集后端级别
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Backend {
+    Wgc,
+    Dda,
+    Gdi,
+}
+
+/// 采集后端优先顺序。默认 WGC → DDA → GDI；可用环境变量覆盖（逗号分隔）：
+///   REBLEACH_CAPTURE_ORDER=wgc,dda,gdi   默认，WGC 优先
+///   REBLEACH_CAPTURE_ORDER=dda,wgc,gdi   WGC 有黄框/兼容问题的机器
+///   REBLEACH_CAPTURE_ORDER=dda,gdi       只用 DDA（GDI 兜底）
+/// GDI 始终保留在末尾，配错环境变量也不会让采集彻底没有兜底。
+fn backend_order() -> &'static [Backend] {
+    static ORDER: std::sync::OnceLock<Vec<Backend>> = std::sync::OnceLock::new();
+    ORDER.get_or_init(|| {
+        let mut v: Vec<Backend> = Vec::new();
+        let raw = std::env::var("REBLEACH_CAPTURE_ORDER").unwrap_or_default();
+        for item in raw.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+            match item.as_str() {
+                "" => {}
+                "wgc" => {
+                    if !v.contains(&Backend::Wgc) {
+                        v.push(Backend::Wgc)
+                    }
+                }
+                "dda" | "dxgi" => {
+                    if !v.contains(&Backend::Dda) {
+                        v.push(Backend::Dda)
+                    }
+                }
+                "gdi" => {
+                    if !v.contains(&Backend::Gdi) {
+                        v.push(Backend::Gdi)
+                    }
+                }
+                other => warn!("🖥️ 未知采集后端 {other}（可选 wgc/dda/gdi），忽略"),
+            }
+        }
+        if v.is_empty() {
+            v.extend([Backend::Wgc, Backend::Dda, Backend::Gdi]);
+        } else if !v.contains(&Backend::Gdi) {
+            v.push(Backend::Gdi);
+        }
+        v
+    })
+}
 
 use anyhow::{Context, Result, anyhow};
 use tracing::{debug, info, warn};
@@ -211,9 +377,11 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// 建立采集会话。后端优先顺序：**DXGI 桌面复制 (DDA)** → GDI。
-    /// WGC 在本机（4K TV + 虚拟显示器共存）上 `CreateForMonitor` 固定返回 0x80070424，
-    /// 已从 fallback 链中移除。详见 P1-2 修复说明。
+    /// 建立采集会话。后端顺序默认 **WGC → DXGI 桌面复制 (DDA) → GDI**，
+    /// 可用 `REBLEACH_CAPTURE_ORDER` 覆盖（见 `backend_order`）。
+    ///
+    /// 每一级的失败都只在时间窗内记忆（`FailWindow` / `WGC_FAILS`），窗口过期后
+    /// 下次重建会自动重试；不再有「一次失败本进程永久跳过」的行为。
     ///
     /// 全局独占：start_for 先停掉任何还在跑的旧采集线程（互斥锁），
     /// 再启动新的，保证同一时刻只有一个 backend。
@@ -260,43 +428,79 @@ impl Capture {
             }
         }
 
-        // —— 后端 1：DXGI 桌面复制 ——
-        match Self::start_dda(&monitors) {
-            Ok(c) => {
-                // 注册停止信号
-                if let Some(ref stop) = c.dda_stop {
-                    *ACTIVE_STOP.lock() = Some(stop.clone());
-                }
-                return Ok(c);
-            }
-            Err(e) => {
-                // P1-1 修复：DDA 首次启动 0x80070057 是时序问题（显卡驱动刚就绪前参数错误），
-                // 等 1~2 秒重试一次大概率能成，不要立刻回退 GDI
-                warn!("🖥️ DDA 首次启动失败，1.5s 后重试一次: {e:#}");
-                std::thread::sleep(Duration::from_millis(1500));
-                match Self::start_dda(&monitors) {
+        let order = backend_order();
+        info!("🖥️ 采集后端顺序: {order:?}");
+
+        let mut last_err = anyhow!("没有可用的采集后端");
+        for backend in order {
+            match backend {
+                Backend::Wgc => match Self::start_wgc(&monitors) {
                     Ok(c) => {
-                        if let Some(ref stop) = c.dda_stop {
-                            *ACTIVE_STOP.lock() = Some(stop.clone());
-                        }
+                        note_upgraded();
+                        Self::register_stop(&c);
                         return Ok(c);
                     }
-                    Err(e2) => warn!("🖥️ DDA 重试仍失败: {e2:#}"),
+                    Err(e) => {
+                        warn!("🖥️ WGC 不可用，降级下一级: {e:#}");
+                        last_err = e;
+                    }
+                },
+                Backend::Dda => {
+                    if DDA_FAILS.should_skip() {
+                        warn!(
+                            "🖥️ DDA 近期失败 {} 次（120s 窗口内），本轮跳过；窗口过期后会自动重试",
+                            DDA_FAILS.count()
+                        );
+                        continue;
+                    }
+                    match Self::start_dda_with_retry(&monitors) {
+                        Ok(c) => {
+                            note_upgraded();
+                            Self::register_stop(&c);
+                            return Ok(c);
+                        }
+                        Err(e) => {
+                            DDA_FAILS.record();
+                            warn!(
+                                "🖥️ DDA 不可用（窗口内第 {} 次失败），降级下一级: {e:#}",
+                                DDA_FAILS.count()
+                            );
+                            last_err = e;
+                        }
+                    }
                 }
+                Backend::Gdi => match Self::start_gdi(&monitors) {
+                    Ok(c) => {
+                        Self::register_stop(&c);
+                        return Ok(c);
+                    }
+                    Err(e) => {
+                        warn!("🖥️ GDI 兜底也失败: {e:#}");
+                        last_err = e;
+                    }
+                },
             }
         }
+        Err(last_err)
+    }
 
-        // P1-2 修复：跳过 WGC——在本机（RTX 3080 + Win11 + 虚拟显示器共存）上
-        // CreateForMonitor 固定返回 0x80070424（服务未安装），
-        // 无例外地注定失败，不再浪费启动时间。DDA 不行就直接 GDI。
-        warn!("🖥️ WGC 已跳过（本机固定 0x80070424），直接 GDI 兜底");
-
-        // —— 后端 2：GDI ——
-        let c = Self::start_gdi(&monitors)?;
-        if let Some(ref stop) = c.gdi_stop {
+    /// 登记本次采集的停止信号，下一次 start_for 先把它停掉（全局独占）
+    fn register_stop(c: &Self) {
+        if let Some(stop) = c.gdi_stop.as_ref().or(c.dda_stop.as_ref()) {
             *ACTIVE_STOP.lock() = Some(stop.clone());
         }
-        Ok(c)
+    }
+
+    /// DDA 启动：首次失败等 1.5s 重试一次（显卡驱动刚就绪时 0x80070057 属时序问题）
+    fn start_dda_with_retry(monitors: &[MonitorInfo]) -> Result<Self> {
+        match Self::start_dda(monitors) {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                warn!("🖥️ DDA 首次启动失败，1.5s 后重试一次: {e:#}");
+                std::thread::sleep(Duration::from_millis(1500));
+                Self::start_dda(monitors)
+            }
+        }
     }
 
     /// DXGI 桌面复制后端。
@@ -308,8 +512,11 @@ impl Capture {
     /// 锁屏/UAC/分辨率切换会让复制会话失效（`DXGI_ERROR_ACCESS_LOST`），
     /// 线程内自动重建；重建期间画面由 `recv_timeout` 的 GDI 安全桌面兜底接管。
     fn start_dda(monitors: &[MonitorInfo]) -> Result<Self> {
-        if DDA_FAILS.load(Ordering::Relaxed) >= DDA_MAX_FAILS {
-            return Err(anyhow!("DDA 已连续故障，跳过直接回退 GDI"));
+        if DDA_FAILS.should_skip() {
+            return Err(anyhow!(
+                "DDA 近期已失败 {} 次（120s 窗口内），跳过",
+                DDA_FAILS.count()
+            ));
         }
         let device = create_device()?;
         let context = unsafe { device.GetImmediateContext() }.context("取 D3D11 上下文失败")?;
@@ -408,6 +615,20 @@ impl Capture {
         // 逐个试建：副屏/虚拟屏上 CreateForMonitor 可能返回 E_INVALIDARG(0x80070057)，
         // IDD 虚拟显示器上还会返回 0x80070424（WGC 不支持间接显示设备）
         for m in monitors {
+            // 间接显示设备（usbmmidd / IddSampleDriver）不在 WGC 支持范围内，直接跳过
+            if m.is_virtual {
+                debug!("🖥️ 显示器 {} 是虚拟显示器，WGC 不支持间接显示，跳过", m.name);
+                continue;
+            }
+            // 同一显示器近期失败过：窗口内不再白试一次
+            if wgc_recently_failed(&m.name) {
+                debug!(
+                    "🖥️ 显示器 {} 近期 WGC 失败过（{}s 窗口内），跳过",
+                    m.name,
+                    WGC_FAIL_WINDOW.as_secs()
+                );
+                continue;
+            }
             let hmon = HMONITOR(m.handle as *mut core::ffi::c_void);
             let item = match unsafe { interop.CreateForMonitor::<GraphicsCaptureItem>(hmon) } {
                 Ok(item) => item,
@@ -416,6 +637,7 @@ impl Capture {
                         "🖥️ 显示器 {} ({}x{}) 创建捕获项失败: {e}",
                         m.name, m.width, m.height
                     );
+                    wgc_note_failure(&m.name);
                     last_err_wgc = Some(anyhow!("CreateForMonitor({}) 失败: {e}", m.name));
                     continue;
                 }
@@ -428,6 +650,7 @@ impl Capture {
                 Ok(g) => g,
                 Err(e) => {
                     warn!("🖥️ 显示器 {} GPU 缩放初始化失败: {e:#}", m.name);
+                    wgc_note_failure(&m.name);
                     continue;
                 }
             };
@@ -441,6 +664,7 @@ impl Capture {
                 Ok(p) => p,
                 Err(e) => {
                     warn!("🖥️ 显示器 {} 创建帧池失败: {e}", m.name);
+                    wgc_note_failure(&m.name);
                     continue;
                 }
             };
@@ -488,10 +712,12 @@ impl Capture {
                 Ok(()) => {}
                 Err(e) => {
                     warn!("🖥️ 显示器 {} 启动捕获失败: {e}", m.name);
+                    wgc_note_failure(&m.name);
                     continue;
                 }
             }
 
+            wgc_note_success(&m.name);
             info!(
                 "🖥️ 选用显示器 {} {}x{} → {}x{}（WGC + GPU 下采样）",
                 m.name, src_w, src_h, dst_w, dst_h
@@ -518,9 +744,12 @@ impl Capture {
     }
 
     /// GDI 兜底采集：BitBlt 抓整块显示器再 StretchBlt 缩到编码尺寸。
-    /// WGC 在 IDD/虚拟显示器上不可用（0x80070424），此时仍能出画面，代价是 CPU 回读。
+    /// WGC 在 IDD/虚拟显示器上不可用（0x80070424），DDA 又可能因驱动/锁屏失效，
+    /// 此时仍能出画面，代价是 CPU 回读。运行到退避窗口后会触发一次重建尝试升回
+    /// （见 `upgrade_due`）。
     fn start_gdi(monitors: &[MonitorInfo]) -> Result<Self> {
         let m = monitors.first().ok_or_else(|| anyhow!("没有可用显示器"))?;
+        note_gdi_started();
         let (src_w, src_h) = (m.width, m.height);
         let (dst_w, dst_h) = crate::video::target_size(src_w, src_h);
         let (tx, rx) = sync_channel::<Vec<u8>>(2);
@@ -814,6 +1043,10 @@ fn dda_loop(
     // DuplicateOutput 却秒成功，不退避会形成每秒数千次的"重建→立即失效"驱动风暴
     let mut rebuilds: u32 = 0;
     let mut last_rebuild: Option<Instant> = None;
+    // 连续健康出帧满 5s 才清零失败窗口：
+    // "启动成功 → 立刻失效"的驱动风暴不能被误判成已恢复，否则失败计数永远攒不起来
+    let mut healthy_since: Option<Instant> = None;
+    let mut fail_cleared = false;
     let mut gpu_ms_avg = 0.0f64;
     let mut gpu_samples: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
@@ -870,6 +1103,12 @@ fn dda_loop(
                 }
                 let _ = unsafe { dupl.ReleaseFrame() };
                 rebuilds = 0;
+                // 稳定出帧 5s → 视为 DDA 已恢复，清零失败窗口
+                let hs = *healthy_since.get_or_insert_with(Instant::now);
+                if !fail_cleared && hs.elapsed() >= Duration::from_secs(5) {
+                    DDA_FAILS.clear();
+                    fail_cleared = true;
+                }
                 // 限速到目标帧率
                 if let Some(rest) = interval.checked_sub(t0.elapsed()) {
                     std::thread::sleep(rest);
@@ -885,6 +1124,8 @@ fn dda_loop(
                     || code == DXGI_ERROR_INVALID_CALL
                     || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
                 {
+                    healthy_since = None;
+                    fail_cleared = false;
                     rebuilds += 1;
                     // 关键：重建必须限速（两次至少间隔 500ms），否则会"重建→立刻失效"风暴
                     if let Some(t) = last_rebuild {
@@ -899,9 +1140,9 @@ fn dda_loop(
                     }
                     if rebuilds > 10 {
                         warn!(
-                            "🖥️ DDA 重建过于频繁（{name} 已达 {rebuilds} 次），放弃 DDA 回退 GDI"
+                            "🖥️ DDA 重建过于频繁（{name} 已达 {rebuilds} 次），放弃 DDA 回退下一级"
                         );
-                        DDA_FAILS.fetch_add(1, Ordering::Relaxed);
+                        DDA_FAILS.record();
                         break;
                     }
                     let mut ok = None;
@@ -929,12 +1170,14 @@ fn dda_loop(
                             warn!(
                                 "🖥️ DDA 复制会话重建失败（{name}），线程退出，等上层重建采集"
                             );
-                            DDA_FAILS.fetch_add(1, Ordering::Relaxed);
+                            DDA_FAILS.record();
                             break;
                         }
                     }
                     continue;
                 }
+                healthy_since = None;
+                fail_cleared = false;
                 if last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
                     warn!("DDA 采集失败（{name}）: {e}");
                     last_warn = Some(Instant::now());

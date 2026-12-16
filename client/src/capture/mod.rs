@@ -67,6 +67,17 @@ pub use stub::{Capture, enumerate};
 #[cfg(windows)]
 pub use windows::{Capture, enumerate};
 
+/// GDI 兜底是否已运行到该重建一次、尝试升回 WGC/DDA 的时机。
+/// 采集线程每轮轮询此判定（退避窗口由 Windows 实现内部维护）。
+#[cfg(windows)]
+pub use windows::upgrade_due;
+
+/// 非 Windows 平台只有 stub 后端，不存在"升回"这回事
+#[cfg(not(windows))]
+pub fn upgrade_due() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

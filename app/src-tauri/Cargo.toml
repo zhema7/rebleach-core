@@ -70,4 +70,21 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    # 后台窗口 PoC（background_window.rs）：WGC CreateForWindow + D3D11 回读 + PostMessage/UIA
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility",
+    "Win32_System_Com",
+    # 子会话 PoC（child_session.rs）：动态解析 wtsapi32 导出
+    "Win32_System_LibraryLoader",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Foundation",
 ] }

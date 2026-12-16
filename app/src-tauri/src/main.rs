@@ -7,8 +7,14 @@
 mod agent;
 #[cfg(feature = "agent")]
 mod agent_app;
+// L1 窗口级后台控制 PoC（WGC CreateForWindow + PostMessage/UIA 注入）
+#[cfg(all(feature = "agent", windows))]
+mod background_window;
 #[cfg(all(feature = "agent", windows))]
 mod child;
+// L2 子会话 PoC（WTSEnableChildSessions / WTSGetChildSessionId）
+#[cfg(all(feature = "agent", windows))]
+mod child_session;
 #[cfg(feature = "controller")]
 mod ai;
 #[cfg(feature = "controller")]
@@ -174,6 +180,13 @@ fn main() {
     #[cfg(all(feature = "agent", windows))]
     let _tray_guard: Option<child::TrayPidGuard> = {
         let args: Vec<String> = std::env::args().collect();
+        // 后台控制 PoC（不占用前台）验证入口：跑完即退出，不进入托盘/服务流程
+        if args.iter().any(|a| a == "--bg-poc") {
+            std::process::exit(background_window::run_cli(&args));
+        }
+        if args.iter().any(|a| a == "--child-session-poc") {
+            std::process::exit(child_session::run_cli());
+        }
         if args.iter().any(|a| a == "--service") {
             if let Err(e) = service::run() {
                 eprintln!("服务运行失败: {e:#}");

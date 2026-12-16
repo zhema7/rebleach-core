@@ -400,6 +400,11 @@ fn capture_thread(
             );
             break CaptureOutcome::Restart;
         }
+        // GDI 兜底跑满退避窗口后重建一次，尝试升回 WGC/DDA（升不上去则退避时间翻倍）
+        if backend == "gdi" && capture::upgrade_due() {
+            info!("⬆️ GDI 兜底已运行较久，重建采集尝试升回 WGC/DDA");
+            break CaptureOutcome::Restart;
+        }
         // 画面静止时 WGC 不出帧，recv_timeout 醒来看切换命令，避免命令饿死
         match cmd_rx.try_recv() {
             Ok(CaptureCmd::SwitchMonitor(i)) => {
