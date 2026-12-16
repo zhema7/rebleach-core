@@ -164,25 +164,65 @@ cargo tauri build --config src-tauri/tauri.agent.conf.json \
 ### 运行服务端
 
 ```bash
+# 口令与 TURN 密钥建议用环境变量注入，避免出现在 ps / systemd unit / shell history
+export REBLEACH_ADMIN_PASS='<管理员密码>'
+export REBLEACH_TURN_SECRET='<coturn static-auth-secret>'
+
 cargo run -p rebleach-server --release -- \
-  --addr 0.0.0.0:8088 \
+  --addr 127.0.0.1:8088 \
   --db ./rebleach.db \
-  --admin-user admin --admin-pass <管理员密码> \
+  --admin-user admin \
   --packages-dir ./packages \
   --public-url https://signal.example.com \
-  --turn-url turn:signal.example.com:3478 \
-  --turn-secret <coturn static-auth-secret>
+  --turn-url turn:signal.example.com:3478
 ```
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--addr` | `0.0.0.0:8088` | 监听地址 |
-| `--db` | `./rebleach.db` | SQLite 数据库（首次启动自动建表） |
-| `--admin-user` / `--admin-pass` | `admin` / `admin` | 管理端 Basic Auth 账号，**上线前务必修改** |
+| `--addr` | `0.0.0.0:8088` | 监听地址。前置 Caddy 时建议改 `127.0.0.1:8088`，不要把 8088 暴露到公网 |
+| `--db` | `./rebleach.db` | SQLite 数据库（首次启动自动建表，自动启用 WAL） |
+| `--admin-user` / `--admin-pass` | `admin` / `admin` | 管理端 Basic Auth 账号。**口令为默认值 `admin/admin` 时服务端拒绝启动**（见下） |
 | `--packages-dir` | `./packages` | 出包中心目录，同时用于 `/bootstrap/agent` 分发 |
-| `--public-url` | 空 | 对外地址，用于拼接一键安装命令；留空时按请求头推导 |
+| `--public-url` | 空 | 对外地址，用于拼接一键安装命令；**生产强烈建议显式填写**，留空时按请求头推导 |
 | `--turn-url` / `--turn-secret` | 空 | coturn 地址与 `static-auth-secret`，留空则不下发 TURN 凭据 |
 | `--turn-ttl` | `600` | 临时 TURN 凭据有效期（秒） |
+| `--max-clients` | `10000` | 全局最大在线 WebSocket 连接数，超出直接返回 503（`ws_rejected` 计数） |
+| `--ws-queue` | `256` | 单连接出站队列容量；队列满说明对端消费过慢，消息丢弃并计入 `outbound_dropped` |
+| `--ws-max-frame` | `262144` | WebSocket 单帧/单消息字节上限（默认 256 KiB） |
+| `--register-per-min` | `60` | 每来源 IP 每分钟允许的设备注册次数（按 `X-Forwarded-For` 首个地址计），0 表示不限 |
+| `--presence-flush-ms` | `5000` | 心跳（`last_seen`/`busy`）批量落库间隔，最小 200ms |
+| `--allow-insecure-defaults` | 关 | 允许用 `admin/admin` 启动，仅限本地开发 |
+
+环境变量：`REBLEACH_ADMIN_PASS`、`REBLEACH_TURN_SECRET` 分别对应 `--admin-pass`、`--turn-secret`。
+
+#### 启动时的安全校验
+
+管理员口令为默认值 `admin/admin` 时，服务端会**直接退出并提示**（退出码 1）：
+
+```
+Error: 拒绝启动：管理员口令仍为默认值 admin/admin。请通过 --admin-pass 指定强口令…
+```
+
+本地临时调试可加 `--allow-insecure-defaults`，生产不要使用。口令长度小于 8 时会打 warn。
+
+#### 运维端点
+
+| 端点 | 鉴权 | 用途 |
+|---|---|---|
+| `/health` | 无 | 存活 + 数据库可用性检查（DB 打不开返回 503 `db_unavailable`） |
+| `/api/v1/status` | Basic Auth | 运行状态与计数器：在线连接数、`pending_presence_writes`、`ws_accepted/rejected`、`outbound_dropped`、`audit_failures`、`audit_throttled`、`session_end_blocked` 等 |
+| `/api/v1/devices` | Basic Auth | 设备列表；`online` 取进程内连接表，`last_seen`/`busy` 以内存为准（批量落库前不回退） |
+
+管理端写操作只接受对应方法：撤销授权是 `DELETE /api/v1/grants/{id}`，`GET` 同一路径返回 **405**（避免浏览器自动带 Basic Auth 造成的 CSRF）。
+
+#### 停机与备份
+
+- 服务端处理 `SIGTERM`/`Ctrl-C`：停止接收新连接 → 落盘待写在线状态 → 重置 `busy` → `PRAGMA wal_checkpoint(TRUNCATE)`，日志会打印 `收到停机信号` 与 `服务已停止`。systemd/docker 的 `stop` 默认就是 SIGTERM。
+- 数据库使用 WAL 模式，会额外产生 `rebleach.db-wal`、`rebleach.db-shm`。**备份请用 SQLite 在线备份**，不要只 `cp` 主库文件：
+  ```bash
+  sqlite3 ./rebleach.db ".backup './backup-$(date +%F).db'"
+  ```
+- 服务端**不会**自动清理 `audit`、`enroll_tokens`、`grants` 表，长期运行请自行加归档/清理任务。
 
 管理网页（Basic Auth）：
 

@@ -174,25 +174,65 @@ cargo tauri build --config src-tauri/tauri.agent.conf.json \
 ### Run the server
 
 ```bash
+# Prefer environment variables for secrets: they stay out of ps / unit files / shell history
+export REBLEACH_ADMIN_PASS='<admin-password>'
+export REBLEACH_TURN_SECRET='<coturn-static-auth-secret>'
+
 cargo run -p rebleach-server --release -- \
-  --addr 0.0.0.0:8088 \
+  --addr 127.0.0.1:8088 \
   --db ./rebleach.db \
-  --admin-user admin --admin-pass <admin-password> \
+  --admin-user admin \
   --packages-dir ./packages \
   --public-url https://signal.example.com \
-  --turn-url turn:signal.example.com:3478 \
-  --turn-secret <coturn-static-auth-secret>
+  --turn-url turn:signal.example.com:3478
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `--addr` | `0.0.0.0:8088` | Listen address |
-| `--db` | `./rebleach.db` | SQLite database (schema created on first start) |
-| `--admin-user` / `--admin-pass` | `admin` / `admin` | Admin Basic Auth credentials; **change them before going live** |
+| `--addr` | `0.0.0.0:8088` | Listen address. Behind Caddy prefer `127.0.0.1:8088` and never expose 8088 publicly |
+| `--db` | `./rebleach.db` | SQLite database (schema created on first start, WAL enabled automatically) |
+| `--admin-user` / `--admin-pass` | `admin` / `admin` | Admin Basic Auth credentials. **The server refuses to start with the default `admin/admin`** (see below) |
 | `--packages-dir` | `./packages` | Package directory, also used by `/bootstrap/agent` |
-| `--public-url` | empty | Public URL used to build one-click install commands; inferred from request headers when empty |
+| `--public-url` | empty | Public URL used to build one-click install commands; **set it explicitly in production** (otherwise inferred from request headers) |
 | `--turn-url` / `--turn-secret` | empty | coturn URL and `static-auth-secret`; no TURN credentials are issued when empty |
 | `--turn-ttl` | `600` | Lifetime of ephemeral TURN credentials (seconds) |
+| `--max-clients` | `10000` | Global concurrent WebSocket limit; extra handshakes get 503 (`ws_rejected`) |
+| `--ws-queue` | `256` | Per-connection outbound queue depth; full queue means a slow peer, messages are dropped and counted in `outbound_dropped` |
+| `--ws-max-frame` | `262144` | WebSocket frame/message size limit in bytes (256 KiB) |
+| `--register-per-min` | `60` | Device registrations per source IP per minute (first `X-Forwarded-For` entry); 0 disables |
+| `--presence-flush-ms` | `5000` | Batch interval for persisting `last_seen`/`busy` (minimum 200ms) |
+| `--allow-insecure-defaults` | off | Allow `admin/admin` at startup; local development only |
+
+Environment variables: `REBLEACH_ADMIN_PASS` and `REBLEACH_TURN_SECRET` map to `--admin-pass` and `--turn-secret`.
+
+#### Startup safety check
+
+With the default `admin/admin` password the server exits immediately (exit code 1):
+
+```
+Error: refusing to start: admin password is still the default admin/admin ...
+```
+
+Use `--allow-insecure-defaults` only for local debugging. Passwords shorter than 8 characters log a warning.
+
+#### Operational endpoints
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `/health` | none | Liveness + database probe (503 `db_unavailable` when SQLite is unusable) |
+| `/api/v1/status` | Basic Auth | Runtime counters: online connections, `pending_presence_writes`, `ws_accepted/rejected`, `outbound_dropped`, `audit_failures`, `audit_throttled`, `session_end_blocked` |
+| `/api/v1/devices` | Basic Auth | Device list; `online` comes from the in-process connection table, `last_seen`/`busy` reflect in-memory state |
+
+Admin mutations only accept their proper method: revoking a grant is `DELETE /api/v1/grants/{id}`; `GET` on the same path returns **405** (prevents Basic-Auth CSRF from a plain link/image).
+
+#### Shutdown and backup
+
+- `SIGTERM`/`Ctrl-C` triggers a graceful stop: stop accepting connections → flush pending presence → reset `busy` → `PRAGMA wal_checkpoint(TRUNCATE)`. Logs print `收到停机信号` and `服务已停止`.
+- WAL mode adds `rebleach.db-wal` / `rebleach.db-shm`. **Back up with SQLite's online backup**, do not just copy the main file:
+  ```bash
+  sqlite3 ./rebleach.db ".backup './backup-$(date +%F).db'"
+  ```
+- `audit`, `enroll_tokens` and `grants` are never pruned automatically; add your own retention/archival job.
 
 Admin pages (Basic Auth):
 

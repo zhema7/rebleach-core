@@ -112,28 +112,49 @@ rebleach-client --server wss://signal.example.com/ws exec dev-0001 -- "hostname"
 ### 4.1 Start the server
 
 ```bash
+# Prefer environment variables for secrets (kept out of ps / unit files / shell history)
+export REBLEACH_ADMIN_PASS='<admin-password>'
+export REBLEACH_TURN_SECRET='<coturn-static-auth-secret>'
+
 rebleach-server \
-  --addr 0.0.0.0:8088 \
+  --addr 127.0.0.1:8088 \
   --db ./rebleach.db \
-  --admin-user admin --admin-pass <admin-password> \
+  --admin-user admin \
   --packages-dir ./packages \
   --public-url https://signal.example.com \
-  --turn-url turn:signal.example.com:3478 \
-  --turn-secret <coturn-static-auth-secret>
+  --turn-url turn:signal.example.com:3478
 ```
 
 | Option | Default | Description |
 |---|---|---|
-| `--addr` | `0.0.0.0:8088` | Listen address |
-| `--db` | `./rebleach.db` | SQLite database; schema is created on first start |
-| `--admin-user` / `--admin-pass` | `admin` / `admin` | Admin Basic Auth credentials; **change them before going live** |
+| `--addr` | `0.0.0.0:8088` | Listen address; prefer `127.0.0.1:8088` behind a reverse proxy |
+| `--db` | `./rebleach.db` | SQLite database; schema is created on first start and WAL is enabled |
+| `--admin-user` / `--admin-pass` | `admin` / `admin` | Admin Basic Auth credentials; **the server refuses to start with the default `admin/admin`** |
 | `--packages-dir` | `./packages` | Package center directory, also used for one-click agent distribution |
-| `--public-url` | empty | Public address used to build one-click install commands; inferred from request headers when empty |
+| `--public-url` | empty | Public address used to build one-click install commands; set it explicitly in production |
 | `--turn-url` / `--turn-secret` | empty | coturn URL and `static-auth-secret`; no TURN credentials are issued when empty |
 | `--turn-ttl` | `600` | Lifetime of ephemeral TURN credentials (seconds) |
+| `--max-clients` | `10000` | Global WebSocket connection limit; extra handshakes get 503 |
+| `--ws-queue` | `256` | Per-connection outbound queue depth (slow peers are shed and counted) |
+| `--ws-max-frame` | `262144` | WebSocket frame/message size limit in bytes |
+| `--register-per-min` | `60` | Device registrations per source IP per minute; 0 disables |
+| `--presence-flush-ms` | `5000` | Batch interval for `last_seen`/`busy` persistence (min 200ms) |
+| `--allow-insecure-defaults` | off | Allow `admin/admin` at startup; local debugging only |
 
 When running behind a reverse proxy, set `--public-url` explicitly; otherwise the one-click install command may end up
 containing an internal address.
+
+### 4.2 Health, status and shutdown
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `/health` | none | Liveness + database probe (503 when SQLite is unusable) |
+| `/api/v1/status` | Basic Auth | Connection counts, pending presence writes and runtime counters |
+| `/api/v1/devices` | Basic Auth | Device list; `busy`/`last_seen` come from in-memory state |
+
+- `SIGTERM`/`Ctrl-C` performs a graceful shutdown (flush presence → reset `busy` → WAL checkpoint).
+- With WAL enabled, back up via `sqlite3 ./rebleach.db ".backup './backup.db'"` instead of copying the main file.
+- Grant revocation only accepts `DELETE /api/v1/grants/{id}`; `GET` returns 405 (CSRF hardening).
 
 ### 4.2 Admin pages
 

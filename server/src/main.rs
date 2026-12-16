@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use axum::body::Body;
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use hmac::{Hmac, Mac};
@@ -16,6 +17,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tracing::{error, info, warn};
 
 // ============================================================
@@ -33,7 +35,9 @@ struct Cli {
     /// 管理端 Basic Auth 用户名
     #[arg(long, default_value = "admin")]
     admin_user: String,
-    #[arg(long, default_value = "admin")]
+    /// 管理端 Basic Auth 口令。建议用环境变量 REBLEACH_ADMIN_PASS 注入，
+    /// 避免出现在 ps / systemd unit / shell history 里
+    #[arg(long, default_value = "admin", env = "REBLEACH_ADMIN_PASS")]
     admin_pass: String,
 
     /// 出包中心目录（安装包产物放这里，管理端可下载）
@@ -44,8 +48,9 @@ struct Cli {
     #[arg(long, default_value = "")]
     turn_url: String,
 
-    /// coturn 的 static-auth-secret，用于签发临时凭据（TURN REST）
-    #[arg(long, default_value = "")]
+    /// coturn 的 static-auth-secret，用于签发临时凭据（TURN REST）。
+    /// 建议用环境变量 REBLEACH_TURN_SECRET 注入，避免留在进程命令行里
+    #[arg(long, default_value = "", env = "REBLEACH_TURN_SECRET")]
     turn_secret: String,
 
     /// 临时凭据有效期（秒）。只覆盖单次建连，不覆盖整个会话，故默认压到 10 分钟
@@ -56,6 +61,30 @@ struct Cli {
     /// 用于生成一键安装脚本与下发配置；留空则按请求 Host / X-Forwarded-Proto 推导
     #[arg(long, default_value = "")]
     public_url: String,
+
+    /// 全局最大同时在线 WebSocket 连接数，超出直接返回 503
+    #[arg(long, default_value_t = 10_000)]
+    max_clients: usize,
+
+    /// 单个客户端出站队列容量（消息条数）。队列满说明对端消费过慢，消息会被丢弃并计数
+    #[arg(long, default_value_t = 256)]
+    ws_queue: usize,
+
+    /// WebSocket 单帧 / 单消息大小上限（字节）
+    #[arg(long, default_value_t = 262_144)]
+    ws_max_frame: usize,
+
+    /// 每个来源 IP 每分钟允许的设备注册（Register）次数，0 表示不限制
+    #[arg(long, default_value_t = 60)]
+    register_per_min: u32,
+
+    /// 在线状态（last_seen/busy）批量落库间隔（毫秒）
+    #[arg(long, default_value_t = 5_000)]
+    presence_flush_ms: u64,
+
+    /// 允许使用默认管理员口令（admin/admin）启动，仅限本地开发
+    #[arg(long)]
+    allow_insecure_defaults: bool,
 }
 
 // ============================================================
@@ -223,13 +252,85 @@ mod serde_sdp {
 #[derive(Debug)]
 struct ClientSlot {
     /// 反向通道：服务器→客户端
-    tx: mpsc::UnboundedSender<WsMsg>,
+    tx: mpsc::Sender<WsMsg>,
     role: Role,
     pubkey: String,
     connected_at: u64,
 }
 
 type ClientMap = RwLock<HashMap<String, Arc<ClientSlot>>>;
+
+// ============================================================
+// 运行时：限额、计数器、在线状态缓存
+// ============================================================
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    max_clients: usize,
+    ws_queue: usize,
+    ws_max_frame: usize,
+    register_per_min: u32,
+    presence_flush_ms: u64,
+}
+
+/// 进程内计数器，暴露到 `/api/v1/status` 与停机日志
+#[derive(Debug, Default)]
+struct Counters {
+    ws_accepted: AtomicU64,
+    ws_rejected: AtomicU64,
+    register_rate_limited: AtomicU64,
+    outbound_dropped: AtomicU64,
+    audit_failures: AtomicU64,
+    audit_throttled: AtomicU64,
+    session_end_blocked: AtomicU64,
+    db_errors: AtomicU64,
+}
+
+/// 待落库的在线状态：心跳只改内存，后台任务批量提交（一次事务一次 fsync）
+#[derive(Debug, Default)]
+struct Presence {
+    dirty: HashMap<String, PresenceEntry>,
+}
+
+impl Presence {
+    /// 读取某个设备的最新在线状态（含尚未落库的部分）
+    fn peek(&self, id: &str) -> Option<PresenceEntry> {
+        self.dirty.get(id).copied()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PresenceEntry {
+    last_seen: u64,
+    /// None = 本次只刷新 last_seen，不改动 busy
+    busy: Option<bool>,
+}
+
+#[derive(Debug)]
+struct Runtime {
+    started_at: u64,
+    limits: Limits,
+    counters: Counters,
+    active_conns: Arc<AtomicUsize>,
+    presence: Mutex<Presence>,
+    /// 每 IP 的注册滑动窗口：(窗口起始秒, 窗口内计数)
+    reg_rate: Mutex<HashMap<String, (u64, u32)>>,
+    /// 高频拒绝事件的审计节流：(event|actor|peer) → 上次落库时刻
+    audit_gate: Mutex<HashMap<String, Instant>>,
+}
+
+impl Runtime {
+    fn new(limits: Limits) -> Self {
+        Self {
+            started_at: now_epoch(),
+            limits,
+            counters: Counters::default(),
+            active_conns: Arc::new(AtomicUsize::new(0)),
+            presence: Mutex::new(Presence::default()),
+            reg_rate: Mutex::new(HashMap::new()),
+            audit_gate: Mutex::new(HashMap::new()),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct AppState {
@@ -241,7 +342,34 @@ struct AppState {
     turn: Arc<(String, String, u64)>,
     /// 对外地址（可空，空则按请求头推导）
     public_url: Arc<String>,
+    rt: Arc<Runtime>,
 }
+
+/// 在阻塞线程池中执行数据库操作。
+///
+/// SQLite 是同步阻塞 API，直接在 async 任务里调用会把 tokio worker 卡住：心跳/信令
+/// 高峰期会连带拖慢 `/health` 与其它会话。这里统一走 `spawn_blocking`，让 worker
+/// 线程只负责调度。闭包内 panic 会传播为任务 panic（与直接调用行为一致）。
+async fn db_op<T, F>(state: &AppState, f: F) -> T
+where
+    F: FnOnce(&mut Connection) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut conn = db.lock();
+        f(&mut conn)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            error!("数据库任务异常终止: {e}");
+            panic!("database task aborted: {e}");
+        }
+    }
+}
+
 
 impl AppState {
     /// 按 TURN REST 规范签发临时凭据：username=过期时间戳，password=HMAC-SHA1(secret, username)
@@ -276,6 +404,18 @@ fn turn_password(secret: &str, username: &str) -> String {
 // 策略引擎（SQLite）
 // ============================================================
 fn db_init(conn: &Connection) -> Result<()> {
+    // WAL + NORMAL：写吞吐数量级提升（默认 DELETE/FULL 每行一次 fsync，实测约 400 次/秒），
+    // 同时仍保证进程崩溃后的原子性与一致性。注意 WAL 会额外产生 -wal/-shm 文件，
+    // 备份需使用 `sqlite3 .backup`（见 README 部署说明）。
+    let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        info!("SQLite journal_mode={mode}（内存库或文件系统不支持 WAL，功能不受影响）");
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS devices (
             id TEXT PRIMARY KEY,
@@ -306,6 +446,9 @@ fn db_init(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_grants_pair
             ON grants(controller_id, controlled_id);
+        -- 到期扫描任务每秒查询 revoked=0 AND end_at<=now，必须走索引
+        CREATE INDEX IF NOT EXISTS idx_grants_end
+            ON grants(revoked, end_at);
         CREATE TABLE IF NOT EXISTS audit (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts INTEGER NOT NULL,
@@ -361,47 +504,212 @@ fn db_init(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// 心跳落库：刷新 last_seen，按需更新「是否被主控连接」
+/// 心跳：只更新内存中的待落库状态，由后台任务批量提交（见 `flush_presence`）。
+///
+/// 旧实现每次心跳都做一次独立 UPDATE，等于每次心跳一次 fsync；在默认 journal 模式下
+/// 单连接写上限约 400 次/秒，15s 心跳下数千台设备就会把全局 DB 锁打满。
 fn touch_device(state: &AppState, id: &Option<String>, busy: Option<bool>) {
     let Some(id) = id.as_ref() else { return };
-    let now = now_epoch();
-    let conn = state.db.lock();
-    let _ = match busy {
-        Some(b) => conn.execute(
-            "UPDATE devices SET last_seen=?1, busy=?2 WHERE id=?3",
-            rusqlite::params![now, b as i64, id],
-        ),
-        None => conn.execute(
-            "UPDATE devices SET last_seen=?1 WHERE id=?2",
-            rusqlite::params![now, id],
-        ),
+    let mut p = state.rt.presence.lock();
+    let e = p.dirty.entry(id.clone()).or_insert(PresenceEntry {
+        last_seen: 0,
+        busy: None,
+    });
+    e.last_seen = now_epoch();
+    if busy.is_some() {
+        e.busy = busy;
+    }
+}
+
+/// 把内存中的在线状态批量写入 devices 表：单事务、一次提交。
+/// 返回实际写入的条数；失败时把本批数据放回待落库队列，避免状态丢失。
+async fn flush_presence(state: &AppState) -> usize {
+    let batch: Vec<(String, u64, Option<bool>)> = {
+        let mut p = state.rt.presence.lock();
+        if p.dirty.is_empty() {
+            return 0;
+        }
+        p.dirty.drain().map(|(k, v)| (k, v.last_seen, v.busy)).collect()
     };
+    let count = batch.len();
+    let retry = batch.clone();
+    let res = db_op(state, move |conn| -> rusqlite::Result<()> {
+        let tx = conn.transaction()?;
+        {
+            let mut with_busy = tx.prepare("UPDATE devices SET last_seen=?1, busy=?2 WHERE id=?3")?;
+            let mut only_seen = tx.prepare("UPDATE devices SET last_seen=?1 WHERE id=?2")?;
+            for (id, ts, busy) in &batch {
+                match busy {
+                    Some(b) => {
+                        with_busy.execute(rusqlite::params![ts, *b as i64, id])?;
+                    }
+                    None => {
+                        only_seen.execute(rusqlite::params![ts, id])?;
+                    }
+                }
+            }
+        }
+        tx.commit()
+    })
+    .await;
+    if let Err(e) = res {
+        error!("在线状态批量落库失败（{count} 条，将重试）: {e}");
+        let mut p = state.rt.presence.lock();
+        for (id, ts, busy) in retry {
+            p.dirty
+                .entry(id)
+                .or_insert(PresenceEntry { last_seen: ts, busy });
+        }
+        return 0;
+    }
+    count
 }
 
 fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_secs()
 }
 
-/// 审计日志：关键事件落 SQLite，管理端「审计日志」页可查
-fn audit(state: &AppState, event: &str, actor: &str, peer: &str, detail: &str) {
-    let conn = state.db.lock();
-    let _ = conn.execute(
-        "INSERT INTO audit(ts, event, actor, peer, detail) VALUES(?1,?2,?3,?4,?5)",
-        rusqlite::params![now_epoch() as i64, event, actor, peer, detail],
-    );
+/// 高频拒绝事件的审计节流窗口
+const AUDIT_THROTTLE: Duration = Duration::from_secs(5);
+
+fn audit_gate_allow(state: &AppState, event: &str, actor: &str, peer: &str) -> bool {
+    let key = format!("{event}|{actor}|{peer}");
+    let now = Instant::now();
+    let mut gate = state.rt.audit_gate.lock();
+    if gate.len() > 4096 {
+        gate.retain(|_, t| now.duration_since(*t) < AUDIT_THROTTLE);
+    }
+    match gate.get(&key) {
+        Some(t) if now.duration_since(*t) < AUDIT_THROTTLE => false,
+        _ => {
+            gate.insert(key, now);
+            true
+        }
+    }
 }
+
+/// 审计日志：关键事件落 SQLite，管理端「审计日志」页可查。
+///
+/// 写入失败不再被静默吞掉：计入 `audit_failures` 并打 error 日志。`sdp_blocked` /
+/// `connect_blocked` 属可被外部高频触发的拒绝事件，按 (event,actor,peer) 做 5s 节流，
+/// 避免「用无效 Sdp 刷审计表」的放大攻击。
+async fn audit(state: &AppState, event: &str, actor: &str, peer: &str, detail: &str) {
+    if matches!(event, "sdp_blocked" | "connect_blocked")
+        && !audit_gate_allow(state, event, actor, peer)
+    {
+        state
+            .rt
+            .counters
+            .audit_throttled
+            .fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let ts = now_epoch() as i64;
+    let (ev, ac, pe, de) = (
+        event.to_string(),
+        actor.to_string(),
+        peer.to_string(),
+        detail.to_string(),
+    );
+    let res = db_op(state, move |conn| {
+        conn.execute(
+            "INSERT INTO audit(ts, event, actor, peer, detail) VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![ts, ev, ac, pe, de],
+        )
+    })
+    .await;
+    if let Err(e) = res {
+        state
+            .rt
+            .counters
+            .audit_failures
+            .fetch_add(1, Ordering::Relaxed);
+        error!("审计写入失败 event={event} actor={actor} peer={peer}: {e}");
+    }
+}
+
+/// 出站队列投递：满/关闭时丢弃并计数，绝不阻塞信令任务。
+fn push_msg(state: &AppState, slot: &ClientSlot, msg: WsMsg) -> bool {
+    match slot.tx.try_send(msg) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            state
+                .rt
+                .counters
+                .outbound_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            warn!("出站队列已满，丢弃一条服务端消息（对端消费过慢）");
+            false
+        }
+        Err(TrySendError::Closed(_)) => false,
+    }
+}
+
+/// 每 IP 每分钟注册次数限速（滑动窗口）
+fn register_allowed(state: &AppState, ip: &str) -> bool {
+    let limit = state.rt.limits.register_per_min;
+    if limit == 0 {
+        return true;
+    }
+    let now = now_epoch();
+    let mut map = state.rt.reg_rate.lock();
+    if map.len() > 8192 {
+        map.retain(|_, (start, _)| now.saturating_sub(*start) < 60);
+    }
+    let e = map.entry(ip.to_string()).or_insert((now, 0));
+    if now.saturating_sub(e.0) >= 60 {
+        *e = (now, 0);
+    }
+    if e.1 >= limit {
+        return false;
+    }
+    e.1 += 1;
+    true
+}
+
+/// 注册报文的长度/字符集校验：HTTP 侧有 `validate_device_id`，WS 侧此前完全没有，
+/// 任意超长 id/pubkey 会被写进 HashMap 与数据库（内存/磁盘放大）。
+fn validate_ws_registration(
+    id: &str,
+    pubkey: &str,
+    hostname: Option<&str>,
+) -> std::result::Result<(), &'static str> {
+    if id.is_empty() || id.len() > 64 {
+        return Err("device id length must be 1..=64");
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("device id must be ascii alphanumeric/-/_");
+    }
+    if pubkey.is_empty() || pubkey.len() > 256 {
+        return Err("pubkey length must be 1..=256");
+    }
+    if let Some(h) = hostname {
+        if h.len() > 128 {
+            return Err("hostname too long");
+        }
+    }
+    Ok(())
+}
+
 
 /// 检查此刻 controller→controlled 是否在有效授权窗口内（精确匹配、一对一）
 fn grant_active(conn: &Connection, controller: &str, controlled: &str, now: u64) -> bool {
-    let mut stmt = conn
-        .prepare(
-            "SELECT 1 FROM grants WHERE controller_id=?1 AND controlled_id=?2
+    let mut stmt = match conn.prepare(
+        "SELECT 1 FROM grants WHERE controller_id=?1 AND controlled_id=?2
          AND revoked=0 AND start_at<=?3 AND end_at>?3 LIMIT 1",
-        )
-        .unwrap();
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            error!("grant 查询编译失败: {e}");
+            return false;
+        }
+    };
     stmt.exists(rusqlite::params![controller, controlled, now])
         .unwrap_or(false)
 }
@@ -416,10 +724,20 @@ fn current_peers(conn: &Connection, id: &str, role: Role, now: u64) -> Vec<Strin
     let sql = format!(
         "SELECT {peer_col} FROM grants WHERE {self_col}=?1 AND revoked=0 AND start_at<=?2 AND end_at>?2"
     );
-    let mut stmt = conn.prepare(&sql).unwrap();
-    let rows = stmt
-        .query_map(rusqlite::params![id, now], |r| r.get::<_, String>(0))
-        .unwrap();
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => {
+            error!("peers 查询编译失败: {e}");
+            return Vec::new();
+        }
+    };
+    let rows = match stmt.query_map(rusqlite::params![id, now], |r| r.get::<_, String>(0)) {
+        Ok(r) => r,
+        Err(e) => {
+            error!("peers 查询失败: {e}");
+            return Vec::new();
+        }
+    };
     rows.filter_map(|r| r.ok()).collect()
 }
 
@@ -545,11 +863,35 @@ fn validate_ssh_pubkey(pubkey: &str) -> Result<(), String> {
 // ============================================================
 // WebSocket handler（axum 0.8 原生 WebSocket）
 // ============================================================
+/// 连接计数守卫：无论正常退出还是 panic 都会归还名额
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 async fn ws_upgrade(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    // 连接数上限：先占位再判断，避免并发下超卖
+    let rt = state.rt.clone();
+    let current = rt.active_conns.fetch_add(1, Ordering::AcqRel) + 1;
+    if current > rt.limits.max_clients {
+        rt.active_conns.fetch_sub(1, Ordering::AcqRel);
+        rt.counters.ws_rejected.fetch_add(1, Ordering::Relaxed);
+        warn!(
+            "拒绝 WS 连接：已达上限 {}（当前 {}）",
+            rt.limits.max_clients, current
+        );
+        return (StatusCode::SERVICE_UNAVAILABLE, "connection limit reached").into_response();
+    }
+    rt.counters.ws_accepted.fetch_add(1, Ordering::Relaxed);
+    let guard = ConnGuard(rt.active_conns.clone());
+
     // Caddy 在前面反代，真实公网 IP 在 X-Forwarded-For 首个地址
     let peer_ip = headers
         .get("x-forwarded-for")
@@ -558,11 +900,16 @@ async fn ws_upgrade(
         .and_then(|v| v.split(',').next())
         .map(|v| v.trim().to_string())
         .unwrap_or_default();
-    upgrade.on_upgrade(move |socket| async move {
-        if let Err(e) = handle_socket(socket, state, peer_ip).await {
-            error!("ws error: {e}");
-        }
-    })
+    let max_frame = rt.limits.ws_max_frame;
+    upgrade
+        .max_message_size(max_frame)
+        .max_frame_size(max_frame)
+        .on_upgrade(move |socket| async move {
+            let _guard = guard;
+            if let Err(e) = handle_socket(socket, state, peer_ip).await {
+                error!("ws error: {e}");
+            }
+        })
 }
 
 async fn handle_socket(
@@ -572,7 +919,8 @@ async fn handle_socket(
 ) -> Result<()> {
     use axum::extract::ws::Message as WsFrame;
 
-    let (tx_back, mut rx_back) = mpsc::unbounded_channel::<WsMsg>();
+    // 有界出站队列：对端消费过慢时丢弃并计数，而不是让内存无界增长
+    let (tx_back, mut rx_back) = mpsc::channel::<WsMsg>(state.rt.limits.ws_queue.max(1));
     let device_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let device_id_clone = device_id.clone();
     let clients = state.clients.clone();
@@ -593,7 +941,7 @@ async fn handle_socket(
                 let msg: WsMsg = match serde_json::from_slice(&bytes) {
                     Ok(m) => m,
                     Err(_) => {
-                        let _ = tx_back.send(WsMsg::Error {
+                        let _ = tx_back.try_send(WsMsg::Error {
                             code: "bad_json".into(),
                             message: "expected WsMsg JSON".into(),
                         });
@@ -605,15 +953,14 @@ async fn handle_socket(
             // —— 服务器→客户端消息转发 ——
             msg = rx_back.recv() => {
                 let Some(msg) = msg else { break };
-                let id = match device_id.lock().clone() {
-                    Some(i) => i,
-                    None => continue,
-                };
+                // 注意：未注册的连接也必须能把 Error 发回去（旧实现在这里直接 continue，
+                // 导致 not_registered / invalid_registration 之类的错误对端永远收不到）。
                 let bytes = match serde_json::to_vec(&msg) {
                     Ok(b) => b,
                     Err(_) => continue,
                 };
                 if socket.send(WsFrame::Binary(bytes.into())).await.is_err() {
+                    let id = device_id.lock().clone().unwrap_or_default();
                     info!("{id} ws send failed, closing");
                     break;
                 }
@@ -630,22 +977,19 @@ async fn handle_socket(
             .unwrap_or(false);
         if mine {
             clients.write().remove(&id);
-            // 掉线即视为空闲，避免管理端一直显示「连接中」
-            let conn = state.db.lock();
-            let _ = conn.execute(
-                "UPDATE devices SET busy=0, last_seen=?1 WHERE id=?2",
-                rusqlite::params![now_epoch(), id],
-            );
+            // 掉线即视为空闲：写内存状态，由后台任务批量落库
+            touch_device(&state, &Some(id.clone()), Some(false));
             info!("disconnected {id}");
         }
     }
     Ok(())
 }
 
+
 /// 处理客户端发来的 WsMsg（抽成独立 async fn 让 select! 里的代码不膨胀）
 async fn handle_incoming_msg(
     msg: WsMsg,
-    tx_back: &mpsc::UnboundedSender<WsMsg>,
+    tx_back: &mpsc::Sender<WsMsg>,
     device_id: &Arc<Mutex<Option<String>>>,
     clients: &Arc<ClientMap>,
     state: &AppState,
@@ -659,35 +1003,68 @@ async fn handle_incoming_msg(
             hostname,
             info,
         } => {
+            if let Err(e) = validate_ws_registration(&id, &pubkey, hostname.as_deref()) {
+                warn!("REGISTER REJECTED id={id}: {e}");
+                let _ = tx_back.try_send(WsMsg::Error {
+                    code: "invalid_registration".into(),
+                    message: e.into(),
+                });
+                return;
+            }
+            // 每 IP 注册限速：只在有 IP 标识（反代透传）时生效
+            if !peer_ip.is_empty() && !register_allowed(state, peer_ip) {
+                state
+                    .rt
+                    .counters
+                    .register_rate_limited
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!("REGISTER RATE LIMITED ip={peer_ip} id={id}");
+                let _ = tx_back.try_send(WsMsg::Error {
+                    code: "rate_limited".into(),
+                    message: "too many registrations from this address".into(),
+                });
+                return;
+            }
             info!("REGISTER id={id} role={role}");
-            // TOFU 服务端侧：同 id 已在线且公钥不同 → 拒绝抢占会话槽
-            if let Some(existing) = clients.read().get(&id) {
-                if existing.pubkey != pubkey {
-                    warn!("REGISTER REJECTED id={id}: 与在线设备公钥不一致");
-                    audit(
-                        state,
-                        "register_conflict",
-                        &id,
-                        "",
-                        "pubkey mismatch with online device",
-                    );
-                    let _ = tx_back.send(WsMsg::Error {
-                        code: "id_conflict".into(),
-                        message: "device id is online with a different key".into(),
-                    });
-                    return;
-                }
+            // TOFU 服务端侧：同 id 已在线且公钥不同 → 拒绝抢占会话槽。
+            // 注意：这里必须先把结论算出来再释放读锁，parking_lot 的 guard 不能跨 await。
+            let conflict = clients
+                .read()
+                .get(&id)
+                .map(|s| s.pubkey != pubkey)
+                .unwrap_or(false);
+            if conflict {
+                warn!("REGISTER REJECTED id={id}: 与在线设备公钥不一致");
+                audit(
+                    state,
+                    "register_conflict",
+                    &id,
+                    "",
+                    "pubkey mismatch with online device",
+                )
+                .await;
+                let _ = tx_back.try_send(WsMsg::Error {
+                    code: "id_conflict".into(),
+                    message: "device id is online with a different key".into(),
+                });
+                return;
             }
             let now = now_epoch();
             let d = info.unwrap_or_default();
             let hostname = hostname.or(d.hostname);
             // Agent 自己拿到的公网 IP 更准（Caddy 透传失败时兜底）
-            let ip =
-                d.ip.filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| peer_ip.to_string());
-            {
-                let conn = state.db.lock();
-                let _ = conn.execute(
+            let ip = d
+                .ip
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| peer_ip.to_string());
+            let (db_id, db_pubkey, db_hostname, db_role) = (
+                id.clone(),
+                pubkey.clone(),
+                hostname.clone(),
+                role.to_string(),
+            );
+            db_op(state, move |conn| {
+                conn.execute(
                     "INSERT INTO devices(id, role, pubkey, hostname, model, os, cpu, memory_mb,
                         storage_gb, ip, region, busy, created_at, last_seen)
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?12)
@@ -696,10 +1073,10 @@ async fn handle_incoming_msg(
                      cpu=excluded.cpu, memory_mb=excluded.memory_mb, storage_gb=excluded.storage_gb,
                      ip=excluded.ip, region=excluded.region, last_seen=excluded.last_seen",
                     rusqlite::params![
-                        id,
-                        role.to_string(),
-                        pubkey,
-                        hostname,
+                        db_id,
+                        db_role,
+                        db_pubkey,
+                        db_hostname,
                         d.model,
                         d.os,
                         d.cpu,
@@ -709,8 +1086,14 @@ async fn handle_incoming_msg(
                         d.region,
                         now
                     ],
-                );
-            }
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                state.rt.counters.db_errors.fetch_add(1, Ordering::Relaxed);
+                error!("设备注册写库失败 id={id}: {e}");
+                0
+            });
             *device_id.lock() = Some(id.clone());
             clients.write().insert(
                 id.clone(),
@@ -721,7 +1104,7 @@ async fn handle_incoming_msg(
                     connected_at: now,
                 }),
             );
-            audit(state, "register", &id, "", &format!("role={role}"));
+            audit(state, "register", &id, "", &format!("role={role}")).await;
             // 注意：TURN 凭据不在这里发。注册不代表允许开会话，提前发等于把中继带宽
             // 开放给任何能注册的客户端（绕过 grant 授权窗）。改为 Connect 校验通过后签发。
         }
@@ -730,7 +1113,7 @@ async fn handle_incoming_msg(
             let from = match device_id.lock().clone() {
                 Some(i) => i,
                 None => {
-                    let _ = tx_back.send(WsMsg::Error {
+                    let _ = tx_back.try_send(WsMsg::Error {
                         code: "not_registered".into(),
                         message: "call register first".into(),
                     });
@@ -738,14 +1121,16 @@ async fn handle_incoming_msg(
                 }
             };
             let now = now_epoch();
-            let allowed = {
-                let conn = state.db.lock();
-                grant_active(&conn, &from, &target, now)
-            };
+            let from_c = from.clone();
+            let target_c = target.clone();
+            let allowed = db_op(state, move |conn| {
+                grant_active(conn, &from_c, &target_c, now)
+            })
+            .await;
             if !allowed {
                 info!("CONNECT BLOCKED {from}→{target} (no active grant)");
-                audit(state, "connect_blocked", &from, &target, "no active grant");
-                let _ = tx_back.send(WsMsg::Error {
+                audit(state, "connect_blocked", &from, &target, "no active grant").await;
+                let _ = tx_back.try_send(WsMsg::Error {
                     code: "window_expired".into(),
                     message: "no active authorization window".into(),
                 });
@@ -758,7 +1143,7 @@ async fn handle_incoming_msg(
                 let slot = match map.get(&target).cloned() {
                     Some(s) => s,
                     None => {
-                        let _ = tx_back.send(WsMsg::Error {
+                        let _ = tx_back.try_send(WsMsg::Error {
                             code: "target_offline".into(),
                             message: format!("{target} is not online"),
                         });
@@ -768,20 +1153,24 @@ async fn handle_incoming_msg(
                 let from_pubkey = map.get(&from).map(|s| s.pubkey.clone()).unwrap_or_default();
                 (slot, from_pubkey)
             };
-            let _ = slot.tx.send(WsMsg::Incoming {
-                from: from.clone(),
-                peer_pubkey: from_pubkey,
-            });
-            let _ = tx_back.send(WsMsg::Incoming {
+            push_msg(
+                state,
+                &slot,
+                WsMsg::Incoming {
+                    from: from.clone(),
+                    peer_pubkey: from_pubkey,
+                },
+            );
+            let _ = tx_back.try_send(WsMsg::Incoming {
                 from: target.clone(),
                 peer_pubkey: slot.pubkey.clone(),
             });
             // 授权窗校验已通过，此刻才为本会话签发 TURN 临时凭据（两端都要，谁打洞失败谁用）
             if let Some(creds) = state.turn_credentials() {
-                let _ = tx_back.send(creds.clone());
-                let _ = slot.tx.send(creds);
+                let _ = tx_back.try_send(creds.clone());
+                push_msg(state, &slot, creds);
             }
-            audit(state, "connect", &from, &target, "incoming dispatched");
+            audit(state, "connect", &from, &target, "incoming dispatched").await;
         }
 
         WsMsg::Sdp {
@@ -791,56 +1180,71 @@ async fn handle_incoming_msg(
             sig,
         } => {
             let from = device_id.lock().clone().unwrap_or_default();
-            let active = {
-                let conn = state.db.lock();
-                let now = now_epoch();
-                let peer_role = clients.read().get(&to).map(|s| s.role);
-                match peer_role {
-                    Some(Role::Controlled) => grant_active(&conn, &from, &to, now),
-                    Some(Role::Controller) => grant_active(&conn, &to, &from, now),
-                    _ => false,
+            let peer_role = clients.read().get(&to).map(|s| s.role);
+            let now = now_epoch();
+            let (from_c, to_c) = (from.clone(), to.clone());
+            let active = match peer_role {
+                Some(Role::Controlled) => {
+                    db_op(state, move |conn| grant_active(conn, &from_c, &to_c, now)).await
                 }
+                Some(Role::Controller) => {
+                    db_op(state, move |conn| grant_active(conn, &to_c, &from_c, now)).await
+                }
+                _ => false,
             };
             if !active {
                 info!("SDP BLOCKED {from}→{to} (window gone)");
-                audit(state, "sdp_blocked", &from, &to, "window gone");
-                let _ = tx_back.send(WsMsg::Evict {
+                audit(state, "sdp_blocked", &from, &to, "window gone").await;
+                let _ = tx_back.try_send(WsMsg::Evict {
                     peer: to.clone(),
                     reason: "window_expired".into(),
                 });
                 if let Some(slot) = clients.read().get(&to).cloned() {
-                    let _ = slot.tx.send(WsMsg::Evict {
-                        peer: from,
-                        reason: "window_expired".into(),
-                    });
+                    push_msg(
+                        state,
+                        &slot,
+                        WsMsg::Evict {
+                            peer: from,
+                            reason: "window_expired".into(),
+                        },
+                    );
                 }
                 return;
             }
             if let Some(slot) = clients.read().get(&to).cloned() {
-                let _ = slot.tx.send(WsMsg::Sdp {
-                    to: from,
-                    data,
-                    kind,
-                    sig,
-                });
+                push_msg(
+                    state,
+                    &slot,
+                    WsMsg::Sdp {
+                        to: from,
+                        data,
+                        kind,
+                        sig,
+                    },
+                );
             }
         }
 
         WsMsg::Ice { to, candidates } => {
             let from = device_id.lock().clone().unwrap_or_default();
-            let active = {
-                let conn = state.db.lock();
-                let now = now_epoch();
-                grant_active(&conn, &from, &to, now) || grant_active(&conn, &to, &from, now)
-            };
+            let now = now_epoch();
+            let (from_c, to_c) = (from.clone(), to.clone());
+            let active = db_op(state, move |conn| {
+                grant_active(conn, &from_c, &to_c, now) || grant_active(conn, &to_c, &from_c, now)
+            })
+            .await;
             if !active {
                 return;
             }
             if let Some(slot) = clients.read().get(&to).cloned() {
-                let _ = slot.tx.send(WsMsg::Ice {
-                    to: from,
-                    candidates,
-                });
+                push_msg(
+                    state,
+                    &slot,
+                    WsMsg::Ice {
+                        to: from,
+                        candidates,
+                    },
+                );
             }
         }
 
@@ -852,9 +1256,26 @@ async fn handle_incoming_msg(
         }
         WsMsg::SessionEnd { peer, reason } => {
             let me = device_id.lock().clone().unwrap_or_default();
-            audit(state, "session_end", &me, &peer, &reason);
+            // 收紧：只允许在双方之间存在有效授权时转发会话结束，否则任意注册者都能
+            // 用伪造的 SessionEnd 打断他人会话。
+            let now = now_epoch();
+            let (a, b) = (me.clone(), peer.clone());
+            let allowed = db_op(state, move |conn| {
+                grant_active(conn, &a, &b, now) || grant_active(conn, &b, &a, now)
+            })
+            .await;
+            if !allowed {
+                state
+                    .rt
+                    .counters
+                    .session_end_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!("SESSION_END BLOCKED {me}→{peer}: 无有效授权");
+                return;
+            }
+            audit(state, "session_end", &me, &peer, &reason).await;
             if let Some(slot) = clients.read().get(&peer).cloned() {
-                let _ = slot.tx.send(WsMsg::SessionEnd { peer: me, reason });
+                push_msg(state, &slot, WsMsg::SessionEnd { peer: me, reason });
             }
         }
         WsMsg::Evict { .. } | WsMsg::Error { .. } => {}
@@ -863,6 +1284,7 @@ async fn handle_incoming_msg(
         }
     }
 }
+
 
 // ============================================================
 // HTTP API（管理端用）
@@ -904,21 +1326,28 @@ fn validate_device_id(id: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 授权时长上限：400 天。用于挡住 `duration_value` 的极端取值（原实现直接
+/// `v as i64 * 2592000`，超大输入会溢出，debug 构建直接 panic）。
+const MAX_GRANT_SECS: u64 = 400 * 86_400;
+
 fn compute_duration_secs(g: &GrantCreate) -> Result<i64, String> {
     // 新格式：duration_unit + duration_value
     if let (Some(unit), Some(val)) = (&g.duration_unit, g.duration_value) {
-        let v = val.max(1);
-        let secs: i64 = match unit.as_str() {
-            "h" => v as i64 * 3600,
-            "d" => v as i64 * 86400,
-            "m" => v as i64 * 2592000,  // 30 天
-            "nm" => v as i64 * 2592000, // n × 30 天（和 m 合并处理）
-            _ => return Err(format!("未知时长单位 {unit}，支持 h/d/m/nm")),
+        let per: u64 = match unit.as_str() {
+            "h" => 3_600,
+            "d" => 86_400,
+            "m" | "nm" => 2_592_000, // 30 天；"nm" 为 n × 30 天，合并处理
+            other => return Err(format!("未知时长单位 {other}，支持 h/d/m/nm")),
         };
-        Ok(secs)
+        let secs = val
+            .max(1)
+            .checked_mul(per)
+            .filter(|s| *s <= MAX_GRANT_SECS)
+            .ok_or_else(|| format!("时长超出上限（最多 {} 天）", MAX_GRANT_SECS / 86_400))?;
+        Ok(secs as i64)
     } else if let Some(s) = g.duration_secs {
         // 旧格式兼容
-        Ok(s.max(60) as i64)
+        Ok(s.max(60).min(MAX_GRANT_SECS) as i64)
     } else {
         Err("必须提供 duration_secs 或 (duration_unit + duration_value)".into())
     }
@@ -943,31 +1372,35 @@ async fn api_grants_create(State(state): State<AppState>, Json(g): Json<GrantCre
     if start < now - 60 {
         return bad("start_at 不能早于当前时间");
     }
-    let end = start + secs;
+    let end = match start.checked_add(secs) {
+        Some(e) => e,
+        None => return bad("授权结束时间溢出"),
+    };
+    let (cid, tid, note) = (g.controller_id.clone(), g.controlled_id.clone(), g.note.clone());
     // 被控端设备 ID 必须在库中存在（防止给不存在的设备开授权）
-    {
-        let conn = state.db.lock();
+    let created: std::result::Result<i64, String> = db_op(&state, move |conn| {
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM devices WHERE id=?1 AND role='controlled' LIMIT 1",
-                rusqlite::params![g.controlled_id],
+                rusqlite::params![&tid],
                 |_| Ok::<_, rusqlite::Error>(true),
             )
             .unwrap_or(false);
         if !exists {
-            return bad(format!("被控端 {} 不存在于设备列表", g.controlled_id));
+            return Err(format!("被控端 {tid} 不存在于设备列表"));
         }
-    }
-    let id = {
-        let conn = state.db.lock();
-        match conn.execute(
+        conn.execute(
             "INSERT INTO grants(controller_id, controlled_id, start_at, end_at, note, created_at)
              VALUES(?1,?2,?3,?4,?5,?6)",
-            rusqlite::params![g.controller_id, g.controlled_id, start, end, g.note, now],
-        ) {
-            Ok(_) => conn.last_insert_rowid(),
-            Err(e) => return bad(e.to_string()),
-        }
+            rusqlite::params![&cid, &tid, start, end, &note, now],
+        )
+        .map(|_| conn.last_insert_rowid())
+        .map_err(|e| e.to_string())
+    })
+    .await;
+    let id = match created {
+        Ok(id) => id,
+        Err(e) => return bad(e),
     };
     audit(
         &state,
@@ -975,7 +1408,8 @@ async fn api_grants_create(State(state): State<AppState>, Json(g): Json<GrantCre
         &g.controller_id,
         &g.controlled_id,
         &format!("grant #{id} window [{start},{end})"),
-    );
+    )
+    .await;
     ok_json(serde_json::json!({
         "ok": true,
         "id": id,
@@ -989,8 +1423,7 @@ async fn api_grants_create(State(state): State<AppState>, Json(g): Json<GrantCre
 
 async fn api_grants_revoke(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     // 查出 controller/controlled 以便主动驱逐
-    let pair: Option<(String, String)> = {
-        let conn = state.db.lock();
+    let pair: Option<(String, String)> = db_op(&state, move |conn| {
         let _ = conn.execute(
             "UPDATE grants SET revoked=1 WHERE id=?",
             rusqlite::params![id],
@@ -1001,21 +1434,30 @@ async fn api_grants_revoke(State(state): State<AppState>, Path(id): Path<i64>) -
             |r| Ok::<_, rusqlite::Error>((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .ok()
-    };
+    })
+    .await;
     if let Some((cid, tid)) = &pair {
-        audit(&state, "grant_revoke", cid, tid, &format!("grant #{id}"));
+        audit(&state, "grant_revoke", cid, tid, &format!("grant #{id}")).await;
         let clients = state.clients.read();
         if let Some(s) = clients.get(cid) {
-            let _ = s.tx.send(WsMsg::Evict {
-                peer: tid.clone(),
-                reason: "revoked".into(),
-            });
+            push_msg(
+                &state,
+                s,
+                WsMsg::Evict {
+                    peer: tid.clone(),
+                    reason: "revoked".into(),
+                },
+            );
         }
         if let Some(s) = clients.get(tid) {
-            let _ = s.tx.send(WsMsg::Evict {
-                peer: cid.clone(),
-                reason: "revoked".into(),
-            });
+            push_msg(
+                &state,
+                s,
+                WsMsg::Evict {
+                    peer: cid.clone(),
+                    reason: "revoked".into(),
+                },
+            );
         }
     }
     ok_json(serde_json::json!({"ok": true}))
@@ -1033,10 +1475,8 @@ async fn api_policy(State(state): State<AppState>, Query(q): Query<PolicyQuery>)
         None => return (StatusCode::BAD_REQUEST, "bad role").into_response(),
     };
     let now = now_epoch();
-    let peers = {
-        let conn = state.db.lock();
-        current_peers(&conn, &q.device, role, now)
-    };
+    let dev = q.device.clone();
+    let peers = db_op(&state, move |conn| current_peers(conn, &dev, role, now)).await;
     ok_json(serde_json::json!({
         "ok": true,
         "data": {
@@ -1049,34 +1489,82 @@ async fn api_policy(State(state): State<AppState>, Query(q): Query<PolicyQuery>)
     }))
 }
 
-async fn health() -> &'static str {
-    "ok"
+/// 存活 + 就绪检查：确认数据库可用（SQLite 打不开/损坏时返回 503，
+/// 便于反代/监控真正区分「进程活着」与「服务可用」）
+async fn health(State(state): State<AppState>) -> Response {
+    let db_ok = db_op(&state, |conn| {
+        conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).is_ok()
+    })
+    .await;
+    if db_ok {
+        (StatusCode::OK, "ok").into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "db_unavailable".to_string(),
+        )
+            .into_response()
+    }
+}
+
+/// 运行状态与计数器（管理端鉴权）：把「信令延迟/丢弃/审计失败」变成可观测指标
+async fn api_status(State(state): State<AppState>) -> Response {
+    let db_ok = db_op(&state, |conn| {
+        conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).is_ok()
+    })
+    .await;
+    let (online, oldest) = {
+        let clients = state.clients.read();
+        let oldest = clients.values().map(|s| s.connected_at).min().unwrap_or(0);
+        (clients.len(), oldest)
+    };
+    let c = &state.rt.counters;
+    let n = |v: &AtomicU64| v.load(Ordering::Relaxed);
+    ok_json(serde_json::json!({
+        "ok": true,
+        "data": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptime_secs": now_epoch().saturating_sub(state.rt.started_at),
+            "db_ok": db_ok,
+            "online_clients": online,
+            "oldest_connection_secs": if oldest == 0 { 0 } else { now_epoch().saturating_sub(oldest) },
+            "pending_presence_writes": state.rt.presence.lock().dirty.len(),
+            "active_connections": state.rt.active_conns.load(Ordering::Relaxed),
+            "max_clients": state.rt.limits.max_clients,
+            "counters": {
+                "ws_accepted": n(&c.ws_accepted),
+                "ws_rejected": n(&c.ws_rejected),
+                "register_rate_limited": n(&c.register_rate_limited),
+                "outbound_dropped": n(&c.outbound_dropped),
+                "audit_failures": n(&c.audit_failures),
+                "audit_throttled": n(&c.audit_throttled),
+                "session_end_blocked": n(&c.session_end_blocked),
+                "db_errors": n(&c.db_errors),
+            },
+        }
+    }))
 }
 
 // ---------- 设备列表（含在线状态） ----------
 async fn api_devices(State(state): State<AppState>) -> Response {
-    let rows: Vec<serde_json::Value> = {
-        let conn = state.db.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, role, COALESCE(pubkey,''), COALESCE(hostname,''), created_at, last_seen,
-                        COALESCE(model,''), COALESCE(os,''), COALESCE(cpu,''),
-                        COALESCE(memory_mb,0), COALESCE(storage_gb,0), COALESCE(ip,''),
-                        COALESCE(region,''), COALESCE(busy,0)
-                 FROM devices ORDER BY last_seen DESC",
-            )
-            .unwrap();
-        let clients = state.clients.read();
-        stmt.query_map([], |r| {
-            let id: String = r.get(0)?;
+    let mut rows: Vec<serde_json::Value> = db_op(&state, |conn| {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, role, COALESCE(pubkey,''), COALESCE(hostname,''), created_at, last_seen,
+                    COALESCE(model,''), COALESCE(os,''), COALESCE(cpu,''),
+                    COALESCE(memory_mb,0), COALESCE(storage_gb,0), COALESCE(ip,''),
+                    COALESCE(region,''), COALESCE(busy,0)
+             FROM devices ORDER BY last_seen DESC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
             Ok(serde_json::json!({
-                "id": id,
+                "id": r.get::<_, String>(0)?,
                 "role": r.get::<_, String>(1)?,
                 "pubkey": r.get::<_, String>(2)?,
                 "hostname": r.get::<_, String>(3)?,
                 "created_at": r.get::<_, i64>(4)?,
                 "last_seen": r.get::<_, i64>(5)?,
-                "online": clients.contains_key(&id),
                 "model": r.get::<_, String>(6)?,
                 "os": r.get::<_, String>(7)?,
                 "cpu": r.get::<_, String>(8)?,
@@ -1086,13 +1574,32 @@ async fn api_devices(State(state): State<AppState>) -> Response {
                 "region": r.get::<_, String>(12)?,
                 "busy": r.get::<_, i64>(13)? != 0,
             }))
-        })
-        .unwrap()
-        .filter_map(|r| r.ok())
-        .collect()
-    };
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    })
+    .await;
+    // 在线状态与 busy 以内存为准（busy/last_seen 是批量落库的，可能比内存滞后几秒）
+    {
+        let clients = state.clients.read();
+        let presence = state.rt.presence.lock();
+        for row in rows.iter_mut() {
+            let Some(id) = row["id"].as_str().map(str::to_string) else {
+                continue;
+            };
+            row["online"] = serde_json::Value::Bool(clients.contains_key(&id));
+            if let Some(p) = presence.peek(&id) {
+                if let Some(busy) = p.busy {
+                    row["busy"] = serde_json::Value::Bool(busy);
+                }
+                row["last_seen"] = serde_json::Value::from(p.last_seen as i64);
+            }
+        }
+    }
     ok_json(serde_json::json!({"ok": true, "data": rows}))
 }
+
 
 // ---------- 紧急控制（管理端直接对在线被控端下发，绕过授权窗口） ----------
 #[derive(Deserialize)]
@@ -1137,8 +1644,8 @@ async fn api_devices_emergency(
         .clients
         .read()
         .get(&id)
-        .and_then(|s| s.tx.send(msg).ok())
-        .is_some();
+        .map(|s| push_msg(&state, s, msg))
+        .unwrap_or(false);
     if !sent {
         return bad("下发失败：被控端信令通道写入失败");
     }
@@ -1148,7 +1655,8 @@ async fn api_devices_emergency(
         "admin",
         &id,
         &format!("action={} delay={delay}", req.action),
-    );
+    )
+    .await;
     ok_json(serde_json::json!({
         "ok": true,
         "id": id,
@@ -1160,16 +1668,15 @@ async fn api_devices_emergency(
 // ---------- 授权列表 ----------
 async fn api_grants_list(State(state): State<AppState>) -> Response {
     let now = now_epoch() as i64;
-    let rows: Vec<serde_json::Value> = {
-        let conn = state.db.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, controller_id, controlled_id, start_at, end_at, revoked,
-                        COALESCE(note,''), created_at
-                 FROM grants ORDER BY id DESC LIMIT 500",
-            )
-            .unwrap();
-        stmt.query_map([], |r| {
+    let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, controller_id, controlled_id, start_at, end_at, revoked,
+                    COALESCE(note,''), created_at
+             FROM grants ORDER BY id DESC LIMIT 500",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
             let start: i64 = r.get(3)?;
             let end: i64 = r.get(4)?;
             let revoked: i64 = r.get(5)?;
@@ -1193,11 +1700,12 @@ async fn api_grants_list(State(state): State<AppState>) -> Response {
                 "note": r.get::<_, String>(6)?,
                 "created_at": r.get::<_, i64>(7)?,
             }))
-        })
-        .unwrap()
-        .filter_map(|r| r.ok())
-        .collect()
-    };
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    })
+    .await;
     ok_json(serde_json::json!({"ok": true, "data": rows}))
 }
 
@@ -1209,15 +1717,14 @@ struct AuditQuery {
 
 async fn api_audit(State(state): State<AppState>, Query(q): Query<AuditQuery>) -> Response {
     let limit = q.limit.unwrap_or(200).min(1000);
-    let rows: Vec<serde_json::Value> = {
-        let conn = state.db.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, ts, event, COALESCE(actor,''), COALESCE(peer,''), COALESCE(detail,'')
-                 FROM audit ORDER BY id DESC LIMIT ?1",
-            )
-            .unwrap();
-        stmt.query_map(rusqlite::params![limit], |r| {
+    let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, ts, event, COALESCE(actor,''), COALESCE(peer,''), COALESCE(detail,'')
+             FROM audit ORDER BY id DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(rusqlite::params![limit], |r| {
             Ok(serde_json::json!({
                 "id": r.get::<_, i64>(0)?,
                 "ts": r.get::<_, i64>(1)?,
@@ -1226,11 +1733,12 @@ async fn api_audit(State(state): State<AppState>, Query(q): Query<AuditQuery>) -
                 "peer": r.get::<_, String>(4)?,
                 "detail": r.get::<_, String>(5)?,
             }))
-        })
-        .unwrap()
-        .filter_map(|r| r.ok())
-        .collect()
-    };
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    })
+    .await;
     ok_json(serde_json::json!({"ok": true, "data": rows}))
 }
 
@@ -1269,14 +1777,15 @@ async fn api_package_download(State(state): State<AppState>, Path(name): Path<St
         Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),
     };
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
-    Response::builder()
+    let mut resp = Response::builder()
         .header("content-type", "application/octet-stream")
-        .header(
-            "content-disposition",
-            format!("attachment; filename=\"{name}\""),
-        )
         .body(body)
-        .unwrap()
+        .unwrap();
+    // 文件名来自管理员放置的包名，仍做一次安全构造（非法头值不能让 handler panic）
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        resp.headers_mut().insert("content-disposition", v);
+    }
+    resp
 }
 
 // ---------- 自动更新 ----------
@@ -1366,11 +1875,9 @@ async fn bootstrap_install_ps1(
     Query(q): Query<TokenQuery>,
 ) -> Response {
     let now = now_epoch() as i64;
-    {
-        let conn = state.db.lock();
-        if let Err((code, msg)) = token_usable(&conn, &q.token, now) {
-            return (code, msg).into_response();
-        }
+    let token = q.token.clone();
+    if let Err((code, msg)) = db_op(&state, move |conn| token_usable(conn, &token, now)).await {
+        return (code, msg).into_response();
     }
     let (http, _) = public_bases(&state, &headers);
     let script = INSTALL_PS1
@@ -1399,34 +1906,47 @@ async fn bootstrap_claim(
     let now = now_epoch() as i64;
     let ip = client_ip(&headers);
     let (http, ws) = public_bases(&state, &headers);
-    let device_id = {
-        let conn = state.db.lock();
+    let token = req.token.trim().to_string();
+    let hostname = req.hostname.unwrap_or_default();
+    let ip_c = ip.clone();
+    // 令牌消费 + 分配 ID + 创建设备必须在同一事务里：旧实现是三条独立语句，
+    // ID 分配或插入失败时令牌已经被烧掉，用户只能重新申请。
+    let claimed: std::result::Result<String, (StatusCode, String)> = db_op(&state, move |conn| {
+        let err = |e: rusqlite::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        let tx = conn.transaction().map_err(err)?;
         // 原子消费：条件更新，影响行数为 0 说明过期/用尽/不存在
-        let n = conn
+        let n = tx
             .execute(
                 "UPDATE enroll_tokens SET used_count=used_count+1, used_at=?2, used_ip=?3
                  WHERE token=?1 AND used_count < max_uses AND expires_at > ?2",
-                rusqlite::params![req.token.trim(), now, ip],
+                rusqlite::params![&token, now, &ip_c],
             )
-            .unwrap_or(0);
+            .map_err(err)?;
         if n == 0 {
-            return match token_usable(&conn, req.token.trim(), now) {
-                Err((code, msg)) => (code, msg).into_response(),
-                Ok(()) => (StatusCode::GONE, "安装令牌已用完").into_response(),
+            return match token_usable(&tx, &token, now) {
+                Err((code, msg)) => Err((code, msg)),
+                Ok(()) => Err((StatusCode::GONE, "安装令牌已用完".to_string())),
             };
         }
-        let Some(id) = alloc_device_id(&conn) else {
-            return bad("设备 ID 分配失败，请重试");
+        let Some(id) = alloc_device_id(&tx) else {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "设备 ID 分配失败，请重试".to_string(),
+            ));
         };
-        let hostname = req.hostname.unwrap_or_default();
-        if let Err(e) = conn.execute(
+        tx.execute(
             "INSERT INTO devices(id, role, hostname, busy, created_at, last_seen)
              VALUES(?1,'controlled',?2,0,?3,0)",
-            rusqlite::params![id, hostname, now],
-        ) {
-            return bad(e.to_string());
-        }
-        id
+            rusqlite::params![&id, &hostname, now],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(id)
+    })
+    .await;
+    let device_id = match claimed {
+        Ok(id) => id,
+        Err((code, msg)) => return (code, msg).into_response(),
     };
     audit(
         &state,
@@ -1434,7 +1954,8 @@ async fn bootstrap_claim(
         "bootstrap",
         &device_id,
         &format!("ip={ip}"),
-    );
+    )
+    .await;
     ok_json(serde_json::json!({
         "ok": true,
         "device_id": device_id,
@@ -1450,11 +1971,9 @@ async fn bootstrap_agent(
     Query(q): Query<TokenQuery>,
 ) -> Response {
     let now = now_epoch() as i64;
-    {
-        let conn = state.db.lock();
-        if let Err((code, msg)) = token_usable(&conn, &q.token, now) {
-            return (code, msg).into_response();
-        }
+    let token = q.token.clone();
+    if let Err((code, msg)) = db_op(&state, move |conn| token_usable(conn, &token, now)).await {
+        return (code, msg).into_response();
     }
     let mut best: Option<(String, u64, i64)> = None;
     if let Ok(mut rd) = tokio::fs::read_dir(state.packages_dir.as_str()).await {
@@ -1517,39 +2036,46 @@ async fn agent_ssh_keys(
         return unauthorized("timestamp out of range");
     }
     let msg = format!("rebleach-agent-keys\n{}\n{}", q.id, q.ts);
-    let keys: Vec<serde_json::Value> = {
-        let conn = state.db.lock();
-        let pk: Option<String> = conn
-            .query_row(
-                "SELECT pubkey FROM devices WHERE id=?1",
-                rusqlite::params![q.id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten();
-        let Some(pk) = pk.filter(|p| !p.is_empty()) else {
-            return unauthorized("unknown device");
-        };
-        if !verify_ed25519(&pk, msg.as_bytes(), &q.sig) {
-            return unauthorized("bad signature");
-        }
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT DISTINCT k.pubkey, k.comment
-             FROM ssh_keys k
-             JOIN grants g ON g.controller_id = k.controller_id
-             WHERE g.controlled_id = ?1 AND k.revoked = 0 AND g.revoked = 0
-               AND g.start_at <= ?2 AND g.end_at > ?2",
-        ) else {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
-        };
-        stmt.query_map(rusqlite::params![q.id, now], |r| {
-            Ok(serde_json::json!({
-                "pubkey": r.get::<_, String>(0)?,
-                "comment": r.get::<_, String>(1)?,
-            }))
+    let (dev_id, sig) = (q.id.clone(), q.sig.clone());
+    let keys: std::result::Result<Vec<serde_json::Value>, (StatusCode, &'static str)> =
+        db_op(&state, move |conn| {
+            let pk: Option<String> = conn
+                .query_row(
+                    "SELECT pubkey FROM devices WHERE id=?1",
+                    rusqlite::params![&dev_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten();
+            let Some(pk) = pk.filter(|p| !p.is_empty()) else {
+                return Err((StatusCode::UNAUTHORIZED, "unknown device"));
+            };
+            if !verify_ed25519(&pk, msg.as_bytes(), &sig) {
+                return Err((StatusCode::UNAUTHORIZED, "bad signature"));
+            }
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT DISTINCT k.pubkey, k.comment
+                 FROM ssh_keys k
+                 JOIN grants g ON g.controller_id = k.controller_id
+                 WHERE g.controlled_id = ?1 AND k.revoked = 0 AND g.revoked = 0
+                   AND g.start_at <= ?2 AND g.end_at > ?2",
+            ) else {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, "db error"));
+            };
+            Ok(stmt
+                .query_map(rusqlite::params![&dev_id, now], |r| {
+                    Ok(serde_json::json!({
+                        "pubkey": r.get::<_, String>(0)?,
+                        "comment": r.get::<_, String>(1)?,
+                    }))
+                })
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                .unwrap_or_default())
         })
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-        .unwrap_or_default()
+        .await;
+    let keys = match keys {
+        Ok(k) => k,
+        Err((code, msg)) => return (code, msg).into_response(),
     };
     ok_json(serde_json::json!({
         "ok": true,
@@ -1576,15 +2102,17 @@ async fn api_enroll_tokens_create(
     let expires = now + ttl;
     let token = random_hex(32);
     let note = req.note.unwrap_or_default();
-    {
-        let conn = state.db.lock();
-        if let Err(e) = conn.execute(
+    let (tok_c, note_c) = (token.clone(), note.clone());
+    let ins = db_op(&state, move |conn| {
+        conn.execute(
             "INSERT INTO enroll_tokens(token, note, created_at, expires_at, max_uses, used_count)
              VALUES(?1,?2,?3,?4,1,0)",
-            rusqlite::params![token, note, now, expires],
-        ) {
-            return bad(e.to_string());
-        }
+            rusqlite::params![&tok_c, &note_c, now, expires],
+        )
+    })
+    .await;
+    if let Err(e) = ins {
+        return bad(e.to_string());
     }
     audit(
         &state,
@@ -1592,7 +2120,8 @@ async fn api_enroll_tokens_create(
         "admin",
         "",
         &format!("ttl={ttl}s note={note}"),
-    );
+    )
+    .await;
     ok_json(serde_json::json!({
         "ok": true,
         "token": token,
@@ -1603,15 +2132,14 @@ async fn api_enroll_tokens_create(
 
 async fn api_enroll_tokens_list(State(state): State<AppState>) -> Response {
     let now = now_epoch() as i64;
-    let rows: Vec<serde_json::Value> = {
-        let conn = state.db.lock();
+    let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
         let Ok(mut stmt) = conn.prepare(
             "SELECT token, note, created_at, expires_at, max_uses, used_count, used_at, used_ip
              FROM enroll_tokens ORDER BY created_at DESC LIMIT 200",
         ) else {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+            return Vec::new();
         };
-        stmt.query_map([], |r| {
+        let Ok(rows) = stmt.query_map([], |r| {
             let expires: i64 = r.get(3)?;
             let used: i64 = r.get(5)?;
             let max: i64 = r.get(4)?;
@@ -1633,10 +2161,12 @@ async fn api_enroll_tokens_list(State(state): State<AppState>) -> Response {
                 "used_ip": r.get::<_, Option<String>>(7)?,
                 "status": status,
             }))
-        })
-        .map(|rows| rows.filter_map(|r| r.ok()).collect())
-        .unwrap_or_default()
-    };
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    })
+    .await;
     ok_json(serde_json::json!({"ok": true, "data": rows}))
 }
 
@@ -1645,14 +2175,16 @@ async fn api_enroll_tokens_revoke(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Response {
-    let deleted = {
-        let conn = state.db.lock();
+    let token = token.clone();
+    let token_c = token.clone();
+    let deleted = db_op(&state, move |conn| {
         conn.execute(
             "DELETE FROM enroll_tokens WHERE token=?1 AND used_count=0",
-            rusqlite::params![token],
+            rusqlite::params![&token_c],
         )
         .unwrap_or(0)
-    };
+    })
+    .await;
     if deleted == 0 {
         return (StatusCode::NOT_FOUND, "令牌不存在或已被使用").into_response();
     }
@@ -1663,7 +2195,8 @@ async fn api_enroll_tokens_revoke(
         "admin",
         "",
         &format!("token={short}…"),
-    );
+    )
+    .await;
     ok_json(serde_json::json!({"ok": true}))
 }
 
@@ -1696,27 +2229,34 @@ async fn api_ssh_keys_create(
             .unwrap_or("")
             .to_string()
     });
-    let id = {
-        let conn = state.db.lock();
+    let (cid, pk, cm) = (req.controller_id.clone(), pubkey.clone(), comment.clone());
+    let ins: std::result::Result<(i64, bool), String> = db_op(&state, move |conn| {
         // 幂等：同一主控端重复登记同一把公钥时直接返回既有记录
         let existing: Option<i64> = conn
             .query_row(
                 "SELECT id FROM ssh_keys WHERE controller_id=?1 AND pubkey=?2 AND revoked=0 LIMIT 1",
-                rusqlite::params![req.controller_id, pubkey],
+                rusqlite::params![&cid, &pk],
                 |r| r.get(0),
             )
             .ok();
         if let Some(id) = existing {
-            return ok_json(serde_json::json!({"ok": true, "id": id, "duplicated": true}));
+            return Ok((id, true));
         }
-        match conn.execute(
+        conn.execute(
             "INSERT INTO ssh_keys(controller_id, pubkey, comment, created_at, revoked)
              VALUES(?1,?2,?3,?4,0)",
-            rusqlite::params![req.controller_id, pubkey, comment, now],
-        ) {
-            Ok(_) => conn.last_insert_rowid(),
-            Err(e) => return bad(e.to_string()),
+            rusqlite::params![&cid, &pk, &cm, now],
+        )
+        .map(|_| (conn.last_insert_rowid(), false))
+        .map_err(|e| e.to_string())
+    })
+    .await;
+    let id = match ins {
+        Ok((id, true)) => {
+            return ok_json(serde_json::json!({"ok": true, "id": id, "duplicated": true}));
         }
+        Ok((id, false)) => id,
+        Err(e) => return bad(e),
     };
     audit(
         &state,
@@ -1724,7 +2264,8 @@ async fn api_ssh_keys_create(
         &req.controller_id,
         "",
         &format!("key #{id}"),
-    );
+    )
+    .await;
     ok_json(serde_json::json!({"ok": true, "id": id, "duplicated": false}))
 }
 
@@ -1738,7 +2279,7 @@ async fn api_ssh_keys_list(
     State(state): State<AppState>,
     Query(q): Query<SshKeyQuery>,
 ) -> Response {
-    let rows: Vec<serde_json::Value> = {
+    let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
         fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
             Ok(serde_json::json!({
                 "id": r.get::<_, i64>(0)?,
@@ -1749,7 +2290,6 @@ async fn api_ssh_keys_list(
                 "revoked": r.get::<_, i64>(5)? != 0,
             }))
         }
-        let conn = state.db.lock();
         let sql = if q.controller_id.is_some() {
             "SELECT id, controller_id, pubkey, comment, created_at, revoked FROM ssh_keys
              WHERE controller_id=?1 ORDER BY id DESC LIMIT 500"
@@ -1758,7 +2298,7 @@ async fn api_ssh_keys_list(
              ORDER BY id DESC LIMIT 500"
         };
         let Ok(mut stmt) = conn.prepare(sql) else {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response();
+            return Vec::new();
         };
         match q.controller_id {
             Some(cid) => stmt
@@ -1770,7 +2310,8 @@ async fn api_ssh_keys_list(
                 .map(|rows| rows.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default(),
         }
-    };
+    })
+    .await;
     ok_json(serde_json::json!({"ok": true, "data": rows}))
 }
 
@@ -1778,11 +2319,12 @@ async fn api_ssh_keys_revoke(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    {
-        let conn = state.db.lock();
-        let _ = conn.execute("UPDATE ssh_keys SET revoked=1 WHERE id=?1", [id]);
-    }
-    audit(&state, "ssh_key_revoke", "admin", "", &format!("key #{id}"));
+    db_op(&state, move |conn| {
+        conn.execute("UPDATE ssh_keys SET revoked=1 WHERE id=?1", [id])
+    })
+    .await
+    .ok();
+    audit(&state, "ssh_key_revoke", "admin", "", &format!("key #{id}")).await;
     ok_json(serde_json::json!({"ok": true}))
 }
 
@@ -1844,6 +2386,54 @@ async fn admin_middleware(
 // ============================================================
 // Main
 // ============================================================
+/// 管理员凭据启动校验：默认口令是公开文档里写明的，直接放行等于把管理端交出去
+fn check_admin_credentials(user: &str, pass: &str, allow_insecure: bool) -> Result<()> {
+    if allow_insecure {
+        warn!("--allow-insecure-defaults 已开启：跳过管理员口令强度校验（仅限本地开发）");
+        return Ok(());
+    }
+    if user == "admin" && pass == "admin" {
+        bail!(
+            "拒绝启动：管理员口令仍为默认值 admin/admin。\
+             请通过 --admin-pass 指定强口令（或设置 REBLEACH_ADMIN_PASS，见 README），\
+             本地临时调试可加 --allow-insecure-defaults"
+        );
+    }
+    if pass.len() < 8 {
+        warn!("管理员口令长度 {} < 8，建议更换为更长的随机口令", pass.len());
+    }
+    Ok(())
+}
+
+/// 优雅停机信号：Ctrl-C 或 SIGTERM（systemd/docker stop 都发 SIGTERM）
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            // 收不到信号时永久等待，避免误触发停机
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                warn!("注册 SIGTERM 失败: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    info!("收到停机信号，停止接收新连接并落盘在线状态");
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -1853,11 +2443,20 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    check_admin_credentials(&cli.admin_user, &cli.admin_pass, cli.allow_insecure_defaults)?;
 
     // DB
-    let conn = Connection::open(&cli.db)?;
+    let conn = Connection::open(&cli.db).with_context(|| format!("打开数据库 {} 失败", cli.db))?;
     db_init(&conn)?;
     std::fs::create_dir_all(&cli.packages_dir).ok();
+    let limits = Limits {
+        max_clients: cli.max_clients.max(1),
+        ws_queue: cli.ws_queue.max(1),
+        // 过小的帧上限会让所有注册报文都被拒，这里兜一个下限
+        ws_max_frame: cli.ws_max_frame.max(8 * 1024),
+        register_per_min: cli.register_per_min,
+        presence_flush_ms: cli.presence_flush_ms.max(200),
+    };
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
         clients: Arc::new(RwLock::new(HashMap::new())),
@@ -1865,7 +2464,50 @@ async fn main() -> Result<()> {
         packages_dir: Arc::new(cli.packages_dir),
         turn: Arc::new((cli.turn_url, cli.turn_secret, cli.turn_ttl)),
         public_url: Arc::new(cli.public_url),
+        rt: Arc::new(Runtime::new(limits)),
     };
+
+    // 上次进程异常退出时 busy 会残留为 1，管理端会一直显示「连接中」。
+    // 启动先把所有设备标记为空闲，真实状态由心跳重新上报。
+    {
+        let st = state.clone();
+        let n = db_op(&st, |conn| {
+            conn.execute("UPDATE devices SET busy=0 WHERE busy<>0", [])
+                .unwrap_or(0)
+        })
+        .await;
+        if n > 0 {
+            info!("启动清理：{n} 台设备的残留 busy 状态已重置");
+        }
+        // WAL 启动时做一次 checkpoint，避免 -wal 文件无限增长
+        db_op(&st, |conn| {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)");
+        })
+        .await;
+    }
+    info!(
+        "限额：max_clients={} ws_queue={} ws_max_frame={}B register_per_min={} presence_flush={}ms",
+        state.rt.limits.max_clients,
+        state.rt.limits.ws_queue,
+        state.rt.limits.ws_max_frame,
+        state.rt.limits.register_per_min,
+        state.rt.limits.presence_flush_ms
+    );
+
+    // 在线状态批量落库任务：把每设备一次 fsync 变成每批一次事务
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let every = Duration::from_millis(state.rt.limits.presence_flush_ms);
+            loop {
+                tokio::time::sleep(every).await;
+                let n = flush_presence(&state).await;
+                if n > 0 {
+                    trace_flush(n);
+                }
+            }
+        });
+    }
 
     // 窗口到期扫描任务：每 1s 找出过期 grant，主动驱逐两端
     {
@@ -1874,13 +2516,12 @@ async fn main() -> Result<()> {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 let now = now_epoch() as i64;
-                let expired: Vec<(i64, String, String)> = {
-                    let conn = state.db.lock();
+                let expired: Vec<(i64, String, String)> = db_op(&state, move |conn| {
                     let Ok(mut stmt) = conn.prepare(
                         "SELECT id, controller_id, controlled_id FROM grants
                          WHERE revoked=0 AND end_at <= ?1",
                     ) else {
-                        continue;
+                        return Vec::new();
                     };
                     let Ok(rows) = stmt.query_map([now], |r| {
                         Ok((
@@ -1889,29 +2530,39 @@ async fn main() -> Result<()> {
                             r.get::<_, String>(2)?,
                         ))
                     }) else {
-                        continue;
+                        return Vec::new();
                     };
                     rows.filter_map(|r| r.ok()).collect()
-                };
+                })
+                .await;
                 for (id, c, t) in expired {
-                    {
-                        let conn = state.db.lock();
-                        let _ = conn.execute("UPDATE grants SET revoked=1 WHERE id=?", [id]);
-                    }
-                    audit(&state, "grant_expire", &c, &t, &format!("grant #{id}"));
+                    db_op(&state, move |conn| {
+                        conn.execute("UPDATE grants SET revoked=1 WHERE id=?", [id])
+                    })
+                    .await
+                    .ok();
+                    audit(&state, "grant_expire", &c, &t, &format!("grant #{id}")).await;
                     {
                         let clients = state.clients.read();
                         if let Some(s) = clients.get(&c) {
-                            let _ = s.tx.send(WsMsg::Evict {
-                                peer: t.clone(),
-                                reason: "window_expired".into(),
-                            });
+                            push_msg(
+                                &state,
+                                s,
+                                WsMsg::Evict {
+                                    peer: t.clone(),
+                                    reason: "window_expired".into(),
+                                },
+                            );
                         }
                         if let Some(s) = clients.get(&t) {
-                            let _ = s.tx.send(WsMsg::Evict {
-                                peer: c.clone(),
-                                reason: "window_expired".into(),
-                            });
+                            push_msg(
+                                &state,
+                                s,
+                                WsMsg::Evict {
+                                    peer: c.clone(),
+                                    reason: "window_expired".into(),
+                                },
+                            );
                         }
                     }
                     info!("grant {id} ({c}→{t}) 已过期，驱逐两端");
@@ -1921,15 +2572,39 @@ async fn main() -> Result<()> {
     }
 
     // API 子路由（带 Basic Auth 保护）
-    let app = build_app(state);
+    let app = build_app(state.clone());
 
-    let listener = tokio::net::TcpListener::bind(&cli.addr).await?;
+    let listener = tokio::net::TcpListener::bind(&cli.addr)
+        .await
+        .with_context(|| format!("监听 {} 失败", cli.addr))?;
     info!(
         "Rebleach 信令服务启动 -> ws://{}/ws   http://{}/api/v1   管理端 http://{}/admin/",
         cli.addr, cli.addr, cli.addr
     );
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    // 停机收尾：把内存里的在线状态落库，并合并 WAL
+    let flushed = flush_presence(&state).await;
+    db_op(&state, |conn| {
+        let _ = conn.execute("UPDATE devices SET busy=0 WHERE busy<>0", []);
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    })
+    .await;
+    let c = &state.rt.counters;
+    info!(
+        "服务已停止：落库在线状态 {flushed} 条；累计 ws_accepted={} ws_rejected={} 丢弃消息={} 审计失败={}",
+        c.ws_accepted.load(Ordering::Relaxed),
+        c.ws_rejected.load(Ordering::Relaxed),
+        c.outbound_dropped.load(Ordering::Relaxed),
+        c.audit_failures.load(Ordering::Relaxed),
+    );
     Ok(())
+}
+
+fn trace_flush(n: usize) {
+    tracing::trace!("在线状态批量落库 {n} 条");
 }
 
 /// 构建 HTTP 路由（信令 WS + 管理 REST + 自动更新）。
@@ -1938,11 +2613,14 @@ fn build_app(state: AppState) -> Router {
     // API 子路由（带 Basic Auth 保护）
     let api = Router::new()
         .route("/grants", post(api_grants_create).get(api_grants_list))
-        .route("/grants/{id}", any(api_grants_revoke))
+        // 只允许 DELETE：撤销是写操作，若同时接受 GET，浏览器会自动回发 Basic Auth
+        // 凭据，一个 <img src="…/api/v1/grants/1"> 就能撤销授权（CSRF）。
+        .route("/grants/{id}", delete(api_grants_revoke))
         .route("/devices", get(api_devices))
         .route("/devices/{id}/emergency", post(api_devices_emergency))
         .route("/policy", get(api_policy))
         .route("/audit", get(api_audit))
+        .route("/status", get(api_status))
         .route("/packages", get(api_packages_list))
         .route("/packages/{name}", get(api_package_download))
         .route(
@@ -2000,6 +2678,17 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    /// 测试用限额：不限注册速率，落库间隔短一些便于验证批量逻辑
+    fn test_limits() -> Limits {
+        Limits {
+            max_clients: 64,
+            ws_queue: 8,
+            ws_max_frame: 262_144,
+            register_per_min: 0,
+            presence_flush_ms: 50,
+        }
+    }
+
     /// 构造测试用 AppState：内存 SQLite + 独立临时 packages 目录 + 固定管理员凭据
     fn test_state() -> AppState {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -2016,6 +2705,7 @@ mod tests {
             packages_dir: Arc::new(tmp.to_string_lossy().to_string()),
             turn: Arc::new((String::new(), String::new(), 0)),
             public_url: Arc::new(String::new()),
+            rt: Arc::new(Runtime::new(test_limits())),
         }
     }
 
@@ -2171,8 +2861,14 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp).unwrap();
         let id = v["id"].as_i64().unwrap();
 
+        // 撤销只接受 DELETE：GET 必须被拒绝（否则浏览器自动回发 Basic Auth → CSRF）
         let (status, _) = get(state.clone(), &format!("/api/v1/grants/{id}"), true).await;
-        // revoke 路由是 any()，GET 也会触发撤销
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        let (_, resp) = get(state.clone(), "/api/v1/grants", true).await;
+        let v: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(v["data"][0]["status"], "active", "GET 不应改变授权状态");
+
+        let (status, _) = delete(state.clone(), &format!("/api/v1/grants/{id}"), true).await;
         assert_eq!(status, StatusCode::OK);
 
         let (_, resp) = get(state, "/api/v1/grants", true).await;
@@ -2535,5 +3231,368 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp).unwrap();
         assert_eq!(v["data"].as_array().unwrap().len(), 1);
         assert_eq!(v["data"][0]["status"], "used");
+    }
+
+    // ============================================================
+    // 本轮加固新增的测试
+    // ============================================================
+
+    /// 默认管理员口令必须拦在启动阶段
+    #[test]
+    fn default_admin_password_rejected() {
+        assert!(check_admin_credentials("admin", "admin", false).is_err());
+        assert!(check_admin_credentials("admin", "admin", true).is_ok());
+        assert!(check_admin_credentials("admin", "s3cret-pass", false).is_ok());
+    }
+
+    /// 授权时长必须有上界，且不能溢出
+    #[tokio::test]
+    async fn grant_duration_overflow_rejected() {
+        let state = test_state();
+        seed_controlled(&state, "200000002");
+        for body in [
+            serde_json::json!({
+                "controller_id": "100000001", "controlled_id": "200000002",
+                "duration_unit": "nm", "duration_value": u64::MAX
+            }),
+            serde_json::json!({
+                "controller_id": "100000001", "controlled_id": "200000002",
+                "duration_unit": "d", "duration_value": 100000
+            }),
+        ] {
+            let (status, resp) =
+                post_json(state.clone(), "/api/v1/grants", &body.to_string(), true).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(String::from_utf8_lossy(&resp).contains("上限"));
+        }
+        // 合法时长仍可创建
+        let body = serde_json::json!({
+            "controller_id": "100000001", "controlled_id": "200000002",
+            "duration_unit": "h", "duration_value": 2
+        });
+        let (status, _) = post_json(state, "/api/v1/grants", &body.to_string(), true).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// 心跳只写内存，flush_presence 才落库（批量提交）
+    #[tokio::test]
+    async fn presence_writes_are_batched() {
+        let state = test_state();
+        seed_controlled(&state, "200000002");
+        touch_device(&state, &Some("200000002".to_string()), Some(true));
+        touch_device(&state, &Some("200000002".to_string()), Some(false));
+
+        let before = db_op(&state, |conn| {
+            conn.query_row(
+                "SELECT last_seen, busy FROM devices WHERE id='200000002'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        })
+        .await;
+        assert_eq!(before, (0, 0), "心跳不应立刻写库");
+
+        assert_eq!(flush_presence(&state).await, 1);
+        let after = db_op(&state, |conn| {
+            conn.query_row(
+                "SELECT last_seen, busy FROM devices WHERE id='200000002'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        })
+        .await;
+        assert!(after.0 > 0, "落库应刷新 last_seen");
+        assert_eq!(after.1, 0, "落库应写入最新的 busy");
+        // 队列已清空，再次 flush 不写任何行
+        assert_eq!(flush_presence(&state).await, 0);
+    }
+
+    /// 高频拒绝事件（sdp_blocked）必须节流，避免被用来刷审计表
+    #[tokio::test]
+    async fn audit_high_frequency_events_throttled() {
+        let state = test_state();
+        for _ in 0..5 {
+            audit(&state, "sdp_blocked", "100000001", "200000002", "window gone").await;
+        }
+        let rows = db_op(&state, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM audit", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        })
+        .await;
+        assert_eq!(rows, 1, "5s 窗口内同一 (event,actor,peer) 只应落一条");
+        assert_eq!(
+            state
+                .rt
+                .counters
+                .audit_throttled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
+        // 普通事件不受节流影响
+        for _ in 0..3 {
+            audit(&state, "register", "100000001", "", "role=controller").await;
+        }
+        let rows = db_op(&state, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM audit", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        })
+        .await;
+        assert_eq!(rows, 4);
+    }
+
+    /// 注册限速：窗口内超出配额即拒绝，窗口滚动后恢复
+    #[test]
+    fn register_rate_limit_works() {
+        let state = test_state();
+        let mut limits = test_limits();
+        limits.register_per_min = 2;
+        let state2 = AppState {
+            rt: Arc::new(Runtime::new(limits)),
+            ..state
+        };
+        assert!(register_allowed(&state2, "1.2.3.4"));
+        assert!(register_allowed(&state2, "1.2.3.4"));
+        assert!(!register_allowed(&state2, "1.2.3.4"), "第 3 次应被限速");
+        assert!(register_allowed(&state2, "5.6.7.8"), "其它 IP 不受影响");
+        // 把窗口推到 60s 之前，计数应重置
+        {
+            let mut map = state2.rt.reg_rate.lock();
+            let e = map.get_mut("1.2.3.4").unwrap();
+            e.0 = e.0.saturating_sub(120);
+        }
+        assert!(register_allowed(&state2, "1.2.3.4"));
+    }
+
+    /// /api/v1/status 暴露连接数、DB 健康与计数器，且需要鉴权
+    #[tokio::test]
+    async fn status_endpoint_reports_counters() {
+        let state = test_state();
+        let (status, _) = get(state.clone(), "/api/v1/status", false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = get(state, "/api/v1/status", true).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["data"]["db_ok"], true);
+        assert_eq!(v["data"]["online_clients"], 0);
+        assert!(v["data"]["counters"]["ws_accepted"].is_number());
+    }
+
+    // ---------- WebSocket 集成测试（真实 listener + tokio-tungstenite） ----------
+    mod ws {
+        use super::*;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as ClientMsg;
+
+        type Client = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+
+        async fn spawn(state: AppState) -> String {
+            let app = build_app(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("ws://{addr}/ws")
+        }
+
+        async fn connect(url: &str) -> Client {
+            let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            ws
+        }
+
+        async fn send(ws: &mut Client, v: serde_json::Value) {
+            ws.send(ClientMsg::Binary(v.to_string().into_bytes().into()))
+                .await
+                .unwrap();
+        }
+
+        /// 读一条服务端消息（JSON），超时/关闭返回 None
+        async fn next_json(ws: &mut Client) -> Option<serde_json::Value> {
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                    .await
+                    .ok()??;
+                match msg.ok()? {
+                    ClientMsg::Binary(b) => return serde_json::from_slice(&b).ok(),
+                    ClientMsg::Text(t) => return serde_json::from_str(&t).ok(),
+                    ClientMsg::Close(_) => return None,
+                    _ => continue,
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn register_rejects_invalid_id() {
+            let state = test_state();
+            let url = spawn(state).await;
+            let mut ws = connect(&url).await;
+            send(
+                &mut ws,
+                serde_json::json!({"type":"register","id":"../bad id","role":"controlled","pubkey":"pk"}),
+            )
+            .await;
+            let msg = next_json(&mut ws).await.expect("应收到错误");
+            assert_eq!(msg["type"], "error");
+            assert_eq!(msg["code"], "invalid_registration");
+
+            // 超长 pubkey 同样拒绝
+            let long = "A".repeat(300);
+            send(
+                &mut ws,
+                serde_json::json!({"type":"register","id":"200000002","role":"controlled","pubkey":long}),
+            )
+            .await;
+            let msg = next_json(&mut ws).await.expect("应收到错误");
+            assert_eq!(msg["code"], "invalid_registration");
+        }
+
+        #[tokio::test]
+        async fn connect_without_register_is_rejected() {
+            let state = test_state();
+            let url = spawn(state).await;
+            let mut ws = connect(&url).await;
+            send(&mut ws, serde_json::json!({"type":"connect","target":"200000002"})).await;
+            let msg = next_json(&mut ws).await.expect("应收到错误");
+            assert_eq!(msg["code"], "not_registered");
+        }
+
+        #[tokio::test]
+        async fn register_persists_device_and_audit() {
+            let state = test_state();
+            let url = spawn(state.clone()).await;
+            let mut ws = connect(&url).await;
+            send(
+                &mut ws,
+                serde_json::json!({
+                    "type":"register","id":"200000002","role":"controlled","pubkey":"pubkey-a",
+                    "hostname":"pc-test"
+                }),
+            )
+            .await;
+            // 等待落库（注册是异步写库，这里轮询 DB）
+            let mut ok = false;
+            for _ in 0..50 {
+                let row: Option<String> = db_op(&state, |conn| {
+                    conn.query_row(
+                        "SELECT hostname FROM devices WHERE id='200000002'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                })
+                .await;
+                if row.as_deref() == Some("pc-test") {
+                    ok = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(ok, "设备应已注册入库");
+            assert!(state.clients.read().contains_key("200000002"));
+        }
+
+        /// SessionEnd 无有效授权时必须被丢弃（防定向打断会话）
+        #[tokio::test]
+        async fn session_end_without_grant_blocked() {
+            let state = test_state();
+            let url = spawn(state.clone()).await;
+            let mut attacker = connect(&url).await;
+            send(
+                &mut attacker,
+                serde_json::json!({"type":"register","id":"100000001","role":"controller","pubkey":"k1"}),
+            )
+            .await;
+            send(
+                &mut attacker,
+                serde_json::json!({"type":"session_end","peer":"200000002","reason":"x"}),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(
+                state
+                    .rt
+                    .counters
+                    .session_end_blocked
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+            let rows = db_op(&state, |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM audit WHERE event='session_end'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+            })
+            .await;
+            assert_eq!(rows, 0, "被拒绝的 SessionEnd 不应写审计");
+        }
+
+        /// 超过 ws_max_frame 的帧应导致连接被关闭
+        #[tokio::test]
+        async fn oversized_frame_closes_connection() {
+            let state = test_state();
+            let url = spawn(state).await;
+            let mut ws = connect(&url).await;
+            let big = serde_json::json!({
+                "type":"register","id":"200000002","role":"controlled","pubkey":"pk",
+                "hostname":"x".repeat(400 * 1024)
+            });
+            let _ = ws
+                .send(ClientMsg::Binary(big.to_string().into_bytes().into()))
+                .await;
+            // 服务端应断开：读到 Close 或 None/Err 都算通过
+            let closed = loop {
+                match tokio::time::timeout(Duration::from_secs(3), ws.next()).await {
+                    Ok(Some(Ok(ClientMsg::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break true,
+                    Ok(Some(Ok(_))) => continue,
+                    Err(_) => break false,
+                }
+            };
+            assert!(closed, "超大帧应导致连接关闭");
+        }
+
+        /// 连接数上限：占满后新的握手返回 503
+        #[tokio::test]
+        async fn connection_limit_enforced() {
+            let state = test_state();
+            let mut limits = test_limits();
+            limits.max_clients = 1;
+            let state = AppState {
+                rt: Arc::new(Runtime::new(limits)),
+                ..state
+            };
+            let url = spawn(state.clone()).await;
+            let _first = connect(&url).await;
+            // 第一个连接已占位；第二个应被拒
+            let resp = reqwest_like_get(&url).await;
+            assert_eq!(resp, StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        /// 用极简的手写 HTTP 握手判断 Upgrade 是否被拒（避免额外依赖）
+        async fn reqwest_like_get(ws_url: &str) -> StatusCode {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let addr = ws_url.trim_start_matches("ws://").trim_end_matches("/ws");
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 256];
+            let n = stream.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let code = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            StatusCode::from_u16(code).unwrap()
+        }
     }
 }

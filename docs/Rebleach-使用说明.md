@@ -105,27 +105,48 @@ rebleach-client --server wss://signal.example.com/ws exec dev-0001 -- "hostname"
 ### 4.1 启动服务端
 
 ```bash
+# 口令/turn 密钥优先用环境变量注入（不会出现在 ps / unit 文件 / shell history）
+export REBLEACH_ADMIN_PASS='<管理员密码>'
+export REBLEACH_TURN_SECRET='<coturn static-auth-secret>'
+
 rebleach-server \
-  --addr 0.0.0.0:8088 \
+  --addr 127.0.0.1:8088 \
   --db ./rebleach.db \
-  --admin-user admin --admin-pass <管理员密码> \
+  --admin-user admin \
   --packages-dir ./packages \
   --public-url https://signal.example.com \
-  --turn-url turn:signal.example.com:3478 \
-  --turn-secret <coturn static-auth-secret>
+  --turn-url turn:signal.example.com:3478
 ```
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--addr` | `0.0.0.0:8088` | 监听地址 |
-| `--db` | `./rebleach.db` | SQLite 数据库，首次启动自动建表 |
-| `--admin-user` / `--admin-pass` | `admin` / `admin` | 管理端 Basic Auth 账号，**上线前务必修改** |
+| `--addr` | `0.0.0.0:8088` | 监听地址；前置 Caddy 时建议 `127.0.0.1:8088` |
+| `--db` | `./rebleach.db` | SQLite 数据库，首次启动自动建表并启用 WAL |
+| `--admin-user` / `--admin-pass` | `admin` / `admin` | 管理端 Basic Auth 账号；**默认口令 `admin/admin` 会被拒绝启动** |
 | `--packages-dir` | `./packages` | 出包中心目录，同时用于一键安装分发 Agent |
-| `--public-url` | 空 | 对外地址，用于拼接一键安装命令；留空按请求头推导 |
+| `--public-url` | 空 | 对外地址，用于拼接一键安装命令；生产建议显式填写 |
 | `--turn-url` / `--turn-secret` | 空 | coturn 地址与 `static-auth-secret`；留空则不下发 TURN 凭据 |
 | `--turn-ttl` | `600` | 临时 TURN 凭据有效期（秒） |
+| `--max-clients` | `10000` | 全局在线 WebSocket 上限，超出返回 503 |
+| `--ws-queue` | `256` | 单连接出站队列容量（满则丢弃并计数，防慢客户端拖垮内存） |
+| `--ws-max-frame` | `262144` | WebSocket 单帧/单消息上限（字节） |
+| `--register-per-min` | `60` | 每来源 IP 每分钟注册次数，0 表示不限 |
+| `--presence-flush-ms` | `5000` | 心跳（`last_seen`/`busy`）批量落库间隔，最小 200ms |
+| `--allow-insecure-defaults` | 关 | 允许 `admin/admin` 启动，仅本地调试 |
 
 反向代理后运行时，`--public-url` 建议显式填写，否则一键安装命令可能拼出内网地址。
+
+### 4.2 健康检查、状态与停机
+
+| 端点 | 鉴权 | 说明 |
+|---|---|---|
+| `/health` | 无 | 存活 + 数据库可用性；DB 不可用返回 503 |
+| `/api/v1/status` | Basic Auth | 连接数、待落库条数与各类计数器 |
+| `/api/v1/devices` | Basic Auth | 设备列表；`busy`/`last_seen` 取内存中的最新值 |
+
+- 停机：`SIGTERM` / `Ctrl-C` 会优雅退出（落盘在线状态 → 重置 busy → WAL checkpoint），日志打印 `收到停机信号`、`服务已停止`。
+- 备份：WAL 模式下请用 `sqlite3 ./rebleach.db ".backup './backup.db'"`，不要只拷贝主库文件。
+- 撤销授权只接受 `DELETE /api/v1/grants/{id}`，`GET` 返回 405（防 CSRF）。
 
 ### 4.2 管理网页
 
