@@ -379,6 +379,14 @@ static THROTTLED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static NV12_FAILS: AtomicU32 = AtomicU32::new(0);
 static NV12_DISABLED: AtomicBool = AtomicBool::new(false);
 
+/// 强制走 BGRA 回读（`REBLEACH_CAPTURE_FMT=bgra`）。
+/// 用途：在支持 NV12 的机器上也能验证"回退路径"的颜色/性能，便于 A/B 对比。
+fn force_bgra() -> bool {
+    std::env::var("REBLEACH_CAPTURE_FMT")
+        .map(|v| v.trim().eq_ignore_ascii_case("bgra"))
+        .unwrap_or(false)
+}
+
 /// 记录一次 NV12 转换失败；达到 3 次判定该驱动不可用
 fn note_nv12_failure() {
     let n = NV12_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1356,8 +1364,8 @@ impl Gpu {
         dst_w: u32,
         dst_h: u32,
     ) -> Result<Self> {
-        // 本进程已判定 NV12 不可用：直接走 BGRA，省掉一次注定失败的尝试
-        if NV12_DISABLED.load(Ordering::Relaxed) {
+        // 本进程已判定 NV12 不可用（或显式要求 BGRA）：直接走 BGRA，省掉一次注定失败的尝试
+        if NV12_DISABLED.load(Ordering::Relaxed) || force_bgra() {
             return Self::build(
                 device,
                 context,
