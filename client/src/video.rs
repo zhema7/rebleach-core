@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use tracing::{debug, error, info, warn};
 
@@ -464,8 +464,181 @@ fn capture_thread(
     Ok(outcome)
 }
 
-/// 编码线程：收转换好的帧 → openh264 编码 → 打包 [1B key][Annex-B] 交发送任务
-/// 码率自适应：每帧读取 stats.bitrate，变化时调用 set_bitrate 生效
+// ============================================================
+// 编码器抽象：软件 openh264 是默认后端；硬件后端（Media Foundation，
+// feature = "hw-h264"）在运行时探测可用才启用，初始化或编码失败自动回退。
+//
+// H.264 专利/许可说明：
+// - 默认后端 openh264 由 Cisco 提供二进制许可，源码内置实现只在编译期参与；
+// - 硬件路径走操作系统/显卡厂商自带的编码器（MF MFT / 厂商驱动），
+//   专利授权由系统或显卡厂商承担，我们不内置任何第三方 H.264 编码实现；
+// - 因此策略是"优先系统/硬件编码器"，而不是把编码器源码打进仓库。
+// ============================================================
+/// 编码器后端
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Hardware,
+    Software,
+}
+
+/// 后端选择策略（纯函数，便于无 GPU 环境下单测）
+pub fn choose_backend(prefer_hw: bool, hw_ready: bool) -> BackendKind {
+    if prefer_hw && hw_ready {
+        BackendKind::Hardware
+    } else {
+        BackendKind::Software
+    }
+}
+
+/// 编码输出：Annex-B，关键帧已确保带 SPS/PPS
+pub struct EncodedChunk {
+    pub key: bool,
+    pub data: Vec<u8>,
+}
+
+/// 视频编码器抽象（编码线程独占使用，故只需 Send）
+pub trait VideoEncoder: Send {
+    fn encode(&mut self, frame: &I420Frame) -> Result<EncodedChunk>;
+    /// 请求下一帧输出 IDR（参数集随帧下发）
+    fn force_keyframe(&mut self);
+    /// 运行中改码率；返回 true 表示已生效，false 表示必须重建编码器
+    fn set_bitrate(&mut self, _bps: u32) -> bool {
+        false
+    }
+    fn backend(&self) -> &'static str;
+    fn is_hardware(&self) -> bool {
+        false
+    }
+}
+
+/// openh264 软件编码后端（默认；与历史行为一致）
+pub struct OpenH264VideoEncoder {
+    enc: openh264::encoder::Encoder,
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+    bps: u32,
+}
+
+impl OpenH264VideoEncoder {
+    pub fn new(bps: u32, fps: u64) -> Result<Self> {
+        use openh264::OpenH264API;
+        use openh264::encoder::Encoder;
+        let enc = Encoder::with_api_config(OpenH264API::from_source(), encoder_config(bps, fps))
+            .context("openh264 编码器初始化失败")?;
+        Ok(Self {
+            enc,
+            sps: None,
+            pps: None,
+            bps,
+        })
+    }
+}
+
+impl VideoEncoder for OpenH264VideoEncoder {
+    fn encode(&mut self, frame: &I420Frame) -> Result<EncodedChunk> {
+        use openh264::encoder::FrameType;
+        let bitstream = self.enc.encode(frame).context("H.264 编码失败")?;
+        let key = matches!(bitstream.frame_type(), FrameType::IDR | FrameType::I);
+        let mut raw = Vec::with_capacity(64 * 1024);
+        bitstream.write_vec(&mut raw);
+        // 缓存参数集：关键帧若不自带 SPS/PPS，补在最前面（解码器首次即可 configure）
+        let mut has_sps = false;
+        let mut has_pps = false;
+        for nal in split_annexb(&raw) {
+            let Some(&hdr) = nal.first() else { continue };
+            match hdr & 0x1f {
+                7 => {
+                    has_sps = true;
+                    self.sps = Some(nal.to_vec());
+                }
+                8 => {
+                    has_pps = true;
+                    self.pps = Some(nal.to_vec());
+                }
+                _ => {}
+            }
+        }
+        if raw.is_empty() {
+            // 编码器按帧率/码率主动跳过（画面无变化或超出预算）
+            return Ok(EncodedChunk { key, data: raw });
+        }
+        let mut data = Vec::with_capacity(raw.len() + 64);
+        if key && !(has_sps && has_pps) {
+            for ps in [self.sps.as_deref(), self.pps.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                data.extend_from_slice(&[0, 0, 0, 1]);
+                data.extend_from_slice(ps);
+            }
+        }
+        data.extend_from_slice(&raw);
+        Ok(EncodedChunk { key, data })
+    }
+
+    fn force_keyframe(&mut self) {
+        self.enc.force_intra_frame();
+    }
+
+    fn set_bitrate(&mut self, bps: u32) -> bool {
+        // openh264 0.8 不支持运行中改码率：记录目标并让调用方重建
+        self.bps = bps;
+        false
+    }
+
+    fn backend(&self) -> &'static str {
+        "openh264"
+    }
+}
+
+/// 创建编码器：硬件优先，失败/不可用自动回退 openh264（并记录一次日志）
+pub fn create_encoder(
+    w: u32,
+    h: u32,
+    fps: u64,
+    bps: u32,
+    allow_hw: bool,
+) -> Result<Box<dyn VideoEncoder>> {
+    if choose_backend(allow_hw, hw_encoder_available()) == BackendKind::Hardware {
+        match hwenc_try_create(w, h, fps, bps) {
+            Ok(enc) => {
+                info!("🎥 使用硬件 H.264 编码器（{}）", enc.backend());
+                return Ok(enc);
+            }
+            Err(e) => warn!("硬件编码初始化失败，回退 openh264: {e:#}"),
+        }
+    }
+    let enc = OpenH264VideoEncoder::new(bps, fps)?;
+    info!(
+        "🎥 使用 openh264 软件编码（{w}x{h}, {}kbps, {fps}fps）",
+        bps / 1000
+    );
+    Ok(Box::new(enc))
+}
+
+#[cfg(all(windows, feature = "hw-h264"))]
+fn hw_encoder_available() -> bool {
+    crate::hwenc::available()
+}
+
+#[cfg(all(windows, feature = "hw-h264"))]
+fn hwenc_try_create(w: u32, h: u32, fps: u64, bps: u32) -> Result<Box<dyn VideoEncoder>> {
+    crate::hwenc::try_create(w, h, fps, bps)
+}
+
+#[cfg(not(all(windows, feature = "hw-h264")))]
+fn hw_encoder_available() -> bool {
+    // 未编译硬件后端：直接走软件路径，避免任何额外的探测开销
+    false
+}
+
+#[cfg(not(all(windows, feature = "hw-h264")))]
+fn hwenc_try_create(_w: u32, _h: u32, _fps: u64, _bps: u32) -> Result<Box<dyn VideoEncoder>> {
+    Err(anyhow!("本构建未启用 hw-h264 feature"))
+}
+
+/// 编码线程：收转换好的帧 → 编码 → 打包 [1B key][Annex-B] 交发送任务
+/// 码率自适应：每帧读取 stats.bitrate，变化时改码率或重建编码器
 fn encode_loop(
     rx: std::sync::mpsc::Receiver<Prepared>,
     pool_tx: std::sync::mpsc::SyncSender<I420Frame>,
@@ -478,9 +651,6 @@ fn encode_loop(
     backend: &'static str,
     stats: Arc<Stats>,
 ) -> Result<()> {
-    use openh264::OpenH264API;
-    use openh264::encoder::Encoder;
-
     // 编码线程是出帧关键路径：提一档优先级，整机繁忙时不被转换线程/UI 抢占
     // （实测争用时单帧 9ms 会被拖到 16–18ms）
     unsafe {
@@ -489,13 +659,12 @@ fn encode_loop(
         };
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
-    // 屏幕内容 + 码率控制：1920x1200 下 6Mbps 足够
-    // 注意 UsageType：ScreenContentRealTime 会启用屏幕内容专用工具，在本机实测
-    // 1920x1200 单帧 39ms；CameraVideoRealTime 同样码率下单帧只需 10ms，故用后者
     let mut cur_bps = stats.bitrate.load(Ordering::Relaxed);
-    let mut encoder =
-        Encoder::with_api_config(OpenH264API::from_source(), encoder_config(cur_bps, fps))
-            .context("openh264 编码器初始化失败")?;
+    // 硬件编码只尝试一次：失败后本会话固定走软件编码，避免每次重建都重试
+    let mut allow_hw = true;
+    // 连续编码失败计数：达到阈值判定后端不可用并回退
+    let mut enc_errors: u32 = 0;
+    let mut encoder = create_encoder(ew, eh, fps, cur_bps, allow_hw)?;
 
     let mut last_log = Instant::now();
     // 上次发出 IDR 的时刻（周期关键帧兜底，见下）
@@ -514,9 +683,7 @@ fn encode_loop(
     let mut conv_ms: f64 = 0.0;
     let mut enc_ms: f64 = 0.0;
     let mut wait_ms: f64 = 0.0;
-    // 缓存的 SPS/PPS：关键帧若不自带参数集，则补在最前面（前端/解码器首次即可 configure）
-    let mut sps: Option<Vec<u8>> = None;
-    let mut pps: Option<Vec<u8>> = None;
+    // 缓存的 SPS/PPS 由编码后端内部维护（见 OpenH264VideoEncoder / 硬件后端）
     // 负载自适应滞回计数（5s 一个统计窗口）
     let mut bad_windows: u32 = 0;
     let mut good_windows: u32 = 0;
@@ -567,27 +734,33 @@ fn encode_loop(
                     }
             }) || (stats.manual.load(Ordering::Relaxed) && last_enc_rebuild.is_none());
             if drift > 0.08 && can_rebuild {
-                match Encoder::with_api_config(
-                    OpenH264API::from_source(),
-                    encoder_config(
-                        target,
+                // 支持动态码率的后端（如 MF 硬件编码器）直接改，免去重建与 IDR 尖峰
+                if encoder.set_bitrate(target) {
+                    cur_bps = target;
+                    info!("🎚️ 码率动态调整 → {} kbps", target / 1000);
+                } else {
+                    match create_encoder(
+                        ew,
+                        eh,
                         stats.fps_target.load(Ordering::Relaxed).max(1) as u64,
-                    ),
-                ) {
-                    Ok(mut e2) => {
-                        e2.force_intra_frame();
-                        encoder = e2;
-                        sps = None;
-                        pps = None;
-                        cur_bps = target;
-                        last_enc_rebuild = Some(Instant::now());
-                        last_idr = Instant::now();
-                        info!(
-                            "🎚️ 码率调整 → {} kbps（编码器重建 + 强制 IDR）",
-                            target / 1000
-                        );
+                        target,
+                        allow_hw,
+                    ) {
+                        Ok(mut e2) => {
+                            e2.force_keyframe();
+                            encoder = e2;
+                            cur_bps = target;
+                            last_enc_rebuild = Some(Instant::now());
+                            last_idr = Instant::now();
+                            enc_errors = 0;
+                            info!(
+                                "🎚️ 码率调整 → {} kbps（编码器重建 + 强制 IDR，backend={}）",
+                                target / 1000,
+                                encoder.backend()
+                            );
+                        }
+                        Err(e) => warn!("编码器重建失败（保持 {cur_bps} bps）: {e}"),
                     }
-                    Err(e) => warn!("编码器重建失败（保持 {cur_bps} bps）: {e}"),
                 }
             } else if drift <= 0.08 {
                 cur_bps = target; // 小偏差不同步，避免频繁重建
@@ -624,7 +797,7 @@ fn encode_loop(
         let req = stats.keyframe_req.load(Ordering::Relaxed);
         if req != stats.keyframe_done.load(Ordering::Relaxed) {
             stats.keyframe_done.store(req, Ordering::Relaxed);
-            encoder.force_intra_frame();
+            encoder.force_keyframe();
             info!("🖼️ 收到关键帧请求（累计 {req}），强制 IDR");
         }
 
@@ -633,53 +806,47 @@ fn encode_loop(
         // 慢链路（<1Mbps）上 IDR 本身就要吃掉一两秒的带宽，改成 5 秒一次减少卡顿尖峰。
         let idr_period = if cur_bps < 1_000_000 { 5 } else { 2 };
         if last_idr.elapsed() >= Duration::from_secs(idr_period) {
-            encoder.force_intra_frame();
+            encoder.force_keyframe();
         }
 
         let te = Instant::now();
-        let bitstream = encoder.encode(&p.frame).context("H.264 编码失败")?;
+        let chunk = match encoder.encode(&p.frame) {
+            Ok(c) => c,
+            Err(e) => {
+                // 缓冲立刻还给采集线程，避免池子枯竭
+                let _ = pool_tx.try_send(p.frame);
+                enc_errors += 1;
+                if enc_errors >= 3 {
+                    // 连续失败：硬件编码器多半已失效（驱动重置/GPU 抢占），
+                    // 本会话永久回退软件编码后重试一次，不中断会话。
+                    warn!(
+                        "编码连续失败 {enc_errors} 次（{e:#}），本会话回退 openh264 软件编码"
+                    );
+                    allow_hw = false;
+                    encoder = create_encoder(ew, eh, fps, cur_bps, false)?;
+                    enc_errors = 0;
+                } else {
+                    warn!("编码失败（{enc_errors}/3）: {e:#}");
+                }
+                skipped += 1;
+                continue;
+            }
+        };
+        enc_errors = 0;
         enc_ms += te.elapsed().as_secs_f64() * 1000.0;
         // 缓冲用完立刻还给采集线程（队列满就丢弃，下一帧重新分配）
         let _ = pool_tx.try_send(p.frame);
 
-        let key = matches!(
-            bitstream.frame_type(),
-            openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I
-        );
-        let mut raw = Vec::with_capacity(64 * 1024);
-        bitstream.write_vec(&mut raw);
-        let nals: Vec<&[u8]> = split_annexb(&raw);
-
-        let mut has_sps = false;
-        let mut has_pps = false;
-        for nal in &nals {
-            let Some(&hdr) = nal.first() else { continue };
-            match hdr & 0x1f {
-                7 => {
-                    has_sps = true;
-                    sps = Some(nal.to_vec());
-                }
-                8 => {
-                    has_pps = true;
-                    pps = Some(nal.to_vec());
-                }
-                _ => {}
-            }
-        }
+        let key = chunk.key;
+        let raw = chunk.data;
 
         if raw.is_empty() {
             // 编码器按帧率/码率主动跳过（画面无变化或超出预算）
             skipped += 1;
         } else {
             // [1B key][Annex-B]：key 供前端选 EncodedVideoChunk.type
-            let mut payload = Vec::with_capacity(raw.len() + 64);
+            let mut payload = Vec::with_capacity(raw.len() + 1);
             payload.push(key as u8);
-            if key && !(has_sps && has_pps) {
-                for ps in [sps.as_deref(), pps.as_deref()].into_iter().flatten() {
-                    payload.extend_from_slice(&[0, 0, 0, 1]);
-                    payload.extend_from_slice(ps);
-                }
-            }
             payload.extend_from_slice(&raw);
             let len = payload.len() as u64;
             let keepalive_copy = payload.clone();
@@ -1323,6 +1490,25 @@ impl openh264::formats::YUVSource for I420Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---------- 编码后端选择 ----------
+    #[test]
+    fn choose_backend_prefers_hardware_only_when_available() {
+        assert_eq!(choose_backend(true, true), BackendKind::Hardware);
+        // 硬件不可用 → 必须回退软件（不能因为"想用硬编"就失败）
+        assert_eq!(choose_backend(true, false), BackendKind::Software);
+        // 本会话已回退过：即使硬件可用也不再尝试
+        assert_eq!(choose_backend(false, true), BackendKind::Software);
+        assert_eq!(choose_backend(false, false), BackendKind::Software);
+    }
+
+    #[cfg(not(all(windows, feature = "hw-h264")))]
+    #[test]
+    fn hw_encoder_stub_reports_disabled() {
+        // 默认构建（未开 hw-h264）必须明确返回错误而不是 panic
+        assert!(!hw_encoder_available());
+        assert!(hwenc_try_create(1920, 1080, 30, 4_000_000).is_err());
+    }
 
     // ---------- target_size ----------
     #[test]

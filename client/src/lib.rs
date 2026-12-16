@@ -5,6 +5,11 @@
 
 #[cfg(feature = "desktop")]
 pub mod audio;
+/// 音频编解码与线上帧格式（平台中立：Linux 上可 `cargo test --no-default-features`）
+pub mod audio_codec;
+/// 系统声音采集（Windows WASAPI loopback；其它平台明确不支持）
+#[cfg(feature = "desktop")]
+pub mod audio_loopback;
 #[cfg(feature = "desktop")]
 pub mod capture;
 #[cfg(feature = "desktop")]
@@ -34,5 +39,8 @@ pub mod tls;
 pub mod jni;
 #[cfg(feature = "desktop")]
 pub mod video;
+/// Windows 硬件 H.264 编码（Media Foundation MFT；默认不编译，需 feature hw-h264）
+#[cfg(all(feature = "desktop", windows, feature = "hw-h264"))]
+pub mod hwenc;
 #[cfg(feature = "desktop")]
 pub mod viewer;

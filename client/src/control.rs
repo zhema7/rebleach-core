@@ -81,6 +81,32 @@ pub fn reset_input_thread() {
     INPUT_ALIVE.store(false, Ordering::SeqCst);
 }
 
+/// 会话结束/重连时释放所有可能被"按住"的键与鼠标按钮。
+///
+/// 为什么必须要：主控端在按住 Ctrl / 鼠标左键时断线（或重连），被控端收不到对应的
+/// keyup/mouseup，Windows 会保持按下状态（拖拽粘住、组合键卡死），只能重启输入。
+/// 这里直接复用既有的注入路径补发释放消息，避免新加一套注入代码。
+pub fn release_all_inputs() {
+    for k in ["Shift", "Control", "Alt", "Meta"] {
+        let _ = submit(InputCommand::Message(ControlMsg::KeyUp {
+            k: k.to_string(),
+            mods: Vec::new(),
+        }));
+    }
+    for b in 0..3u8 {
+        let _ = submit(InputCommand::Message(ControlMsg::MouseUp { b }));
+    }
+}
+
+/// 会话结束/文件通道断开：丢弃未完成的文件接收。
+///
+/// 通道已断，剩余分块不会再到达；保留半截状态会让下一次传输的块序号校验失败。
+pub fn cancel_file_transfer() {
+    if FILE_RX.lock().take().is_some() {
+        info!("📁 会话结束，已丢弃未完成的文件接收");
+    }
+}
+
 fn input_loop(rx: mpsc::Receiver<InputCommand>, generation: u64) {
     // 本线程是否附着过安全桌面（Winlogon）。附过之后再回到普通桌面，
     // SendInput 会被系统永久拒绝，只能让线程自毁由外部重建。

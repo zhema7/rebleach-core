@@ -621,23 +621,40 @@ struct Session {
     pc: Arc<RTCPeerConnection>,
     /// 会话内的后台任务（采集发送 / 帧转发 / 输入转发）
     tasks: TaskList,
+    /// 已打开且尚未退出的终端 sid：会话结束时补发 TermExit，让 UI 清掉死标签页
+    term_sids: Arc<parking_lot::Mutex<std::collections::HashSet<u16>>>,
+    /// 本端是否为被控端（决定 teardown 是否要释放本地注入状态）
+    controlled: bool,
     /// 音频播放句柄（主控端）；drop 时自动停止流
     #[cfg(feature = "desktop")]
-    _audio_playback: Option<audio::AudioPlayback>,
+    _audio_playback: Option<audio::AudioReceiver>,
     /// 音频采集句柄（被控端）；drop 时自动停止流
     #[cfg(feature = "desktop")]
-    _audio_capture: Option<audio::AudioCapture>,
+    _audio_capture: Option<audio::AudioCaptureHandle>,
 }
 
 impl Session {
-    fn new(pc: Arc<RTCPeerConnection>, tasks: TaskList) -> Self {
+    fn new(pc: Arc<RTCPeerConnection>, tasks: TaskList, controlled: bool) -> Self {
         Self {
             pc,
             tasks,
+            term_sids: Default::default(),
+            controlled,
             #[cfg(feature = "desktop")]
             _audio_playback: None,
             #[cfg(feature = "desktop")]
             _audio_capture: None,
+        }
+    }
+
+    /// 会话结束：对仍打开的终端补发 TermExit（终端不可恢复，见 docs）
+    fn notify_terms_closed(&self, sink: &EventSink) {
+        let sids: Vec<u16> = {
+            let mut g = self.term_sids.lock();
+            g.drain().collect()
+        };
+        for sid in sids {
+            sink(SessionEvent::TermExit { sid, code: -1 });
         }
     }
 
@@ -656,6 +673,16 @@ impl Session {
             a.finish_all();
         }
         *TERM_AUDIT.lock() = None;
+        #[cfg(feature = "desktop")]
+        {
+            if self.controlled {
+                // 被控端：连接断开时主控端可能正"按住"键鼠，本地必须主动释放，
+                // 否则 Windows 上会出现 Ctrl 粘住 / 鼠标一直拖拽。
+                crate::control::release_all_inputs();
+                // 文件接收状态作废：通道已断，后续分块不会再到达
+                crate::control::cancel_file_transfer();
+            }
+        }
         let pc = self.pc.clone();
         tokio::spawn(async move {
             // 关闭前先结算一次 ICE 统计（关掉之后就拿不到了）
@@ -756,12 +783,125 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// M1 能力列表（Hello 协商用）
+/// 基础能力列表（Hello 协商用）
 ///
 /// `file-dc`：本端支持把 File* 控制消息放到独立的 `file` 通道上。
 /// 只有对端在 Hello 里也声明了该能力，发送侧才会启用独立通道；
 /// 否则退回 input/ctrl（对 0.4.x 及更早的对端保持原有行为）。
-const CAPS: &[&str] = &["media-dc", "input-dc", "rtt-probe", "feedback", "term", "file-dc"];
+const BASE_CAPS: &[&str] = &["media-dc", "input-dc", "rtt-probe", "feedback", "term", "file-dc"];
+
+/// 本端实际可用的能力列表。
+///
+/// 新增能力全部通过 `Hello.caps` 字符串门控，**不新增任何协议字段**：
+/// - `audio-opus`：本构建链接了 libopus，`audio` 通道发 AFOP 帧（对端也声明才启用）
+/// - `audio-loopback`：支持采集系统声音（Windows WASAPI loopback）
+/// - `h264-hw`：本机会用硬件 H.264 编码（探测到 Media Foundation 硬编）
+/// - `resume-v2`：支持会话恢复语义（重连后重放画质/显示器意图、重建各通道、
+///   清空对端输入状态）。旧对端会忽略未知字符串，行为完全不变。
+pub fn capability_list() -> Vec<String> {
+    let mut v: Vec<String> = BASE_CAPS.iter().map(|c| c.to_string()).collect();
+    if crate::audio_codec::opus_compiled() {
+        v.push("audio-opus".into());
+    }
+    #[cfg(feature = "desktop")]
+    {
+        if crate::audio_loopback::supported() {
+            v.push("audio-loopback".into());
+        }
+    }
+    #[cfg(all(feature = "desktop", windows, feature = "hw-h264"))]
+    {
+        if crate::hwenc::available() {
+            v.push("h264-hw".into());
+        }
+    }
+    v.push("resume-v2".into());
+    v
+}
+
+// ============================================================
+// 会话恢复：跨重连的意图与输入状态
+// ============================================================
+/// 主控端跨重连需要重放的状态。
+///
+/// 关键点：**全部复用既有 ControlMsg**（SetQuality / SwitchMonitor / SetResolution），
+/// 所以旧被控端也能正确处理；没有新增字段，服务端更不需要改动。
+#[derive(Debug, Clone, Default, PartialEq)]
+struct SessionIntent {
+    quality: Option<(String, u32, u32)>,
+    monitor: Option<u32>,
+    resolution: Option<(u32, u32)>,
+}
+
+impl SessionIntent {
+    fn observe(&mut self, m: &ControlMsg) {
+        match m {
+            ControlMsg::SetQuality {
+                level,
+                bitrate_kbps,
+                max_width,
+            } => {
+                self.quality = Some((level.clone(), *bitrate_kbps, *max_width));
+            }
+            ControlMsg::SwitchMonitor { index } => self.monitor = Some(*index),
+            ControlMsg::SetResolution { width, height } => {
+                self.resolution = Some((*width, *height));
+            }
+            _ => {}
+        }
+    }
+
+    /// 重连后按固定顺序重放（画质 → 显示器 → 分辨率）
+    fn replay(&self) -> Vec<ControlMsg> {
+        let mut out = Vec::new();
+        if let Some((level, bitrate_kbps, max_width)) = &self.quality {
+            out.push(ControlMsg::SetQuality {
+                level: level.clone(),
+                bitrate_kbps: *bitrate_kbps,
+                max_width: *max_width,
+            });
+        }
+        if let Some(index) = self.monitor {
+            out.push(ControlMsg::SwitchMonitor { index });
+        }
+        if let Some((width, height)) = self.resolution {
+            out.push(ControlMsg::SetResolution { width, height });
+        }
+        out
+    }
+}
+
+/// 输入代次：每次新的会话 ctrl 通道打开时自增，输入转发任务据此补发松键/松按钮。
+/// 不这么做的话，重连瞬间按住 Ctrl/鼠标左键会导致对端一直"卡住"。
+static INPUT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn bump_input_generation() {
+    INPUT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 重连后需要补发的释放消息（纯函数，便于单测）
+fn release_inputs(keys: &[String], buttons: &[u8]) -> Vec<ControlMsg> {
+    let mut out = Vec::new();
+    for k in keys {
+        out.push(ControlMsg::KeyUp {
+            k: k.clone(),
+            mods: Vec::new(),
+        });
+    }
+    for b in buttons {
+        out.push(ControlMsg::MouseUp { b: *b });
+    }
+    out
+}
+
+/// 被控端音频编码模式（0=未协商 1=裸 PCM 2=Opus）。
+/// 注意：按**会话**（PeerConnection）保存，允许多主控端各自协商不同格式；
+/// 主控端的 Hello 可能在 `audio` 通道打开之后才到，所以采集启动要等这个值。
+type AudioModeSlot = Arc<std::sync::atomic::AtomicU8>;
+
+const AUDIO_MODE_UNKNOWN: u8 = 0;
+const AUDIO_MODE_PCM: u8 = 1;
+const AUDIO_MODE_OPUS: u8 = 2;
 
 /// 终端通道：有序 + 可靠（终端不能乱序、不能丢字符）
 fn term_dc_init() -> Option<RTCDataChannelInit> {
@@ -970,19 +1110,67 @@ async fn controller_session(
 
     // 活跃 DC 槽位 + 常驻输入转发任务：跨重连复用
     let active_dc: ActiveDcSlot = Default::default();
+    // 会话意图（画质/显示器/分辨率）：跨重连保留，新会话建立后重放
+    let intent: Arc<parking_lot::Mutex<SessionIntent>> = Default::default();
     {
         let slot = active_dc.clone();
+        let intent_slot = intent.clone();
         let mut rx = input_rx;
         tokio::spawn(async move {
             // M1 输入合并：连续事件（PointerMove）只保留最后一个，16ms 定时 flush；
             // 瞬时事件（Down/Up/Key/Wheel）立即发送，避免点击被合并掉。
             let mut pending: Option<ControlMsg> = None;
+            // 会话恢复：记录"仍被按住"的键与鼠标按钮，重连后补发释放消息
+            let mut pressed_keys: Vec<String> = Vec::new();
+            let mut pressed_buttons: Vec<u8> = Vec::new();
+            let mut generation = INPUT_GEN.load(std::sync::atomic::Ordering::Relaxed);
             let mut tick = tokio::time::interval(Duration::from_millis(16));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                // 新会话已建立：先释放旧会话残留的按键/按钮，再继续转发
+                let current = INPUT_GEN.load(std::sync::atomic::Ordering::Relaxed);
+                if current != generation {
+                    generation = current;
+                    let msgs = release_inputs(&pressed_keys, &pressed_buttons);
+                    if !msgs.is_empty() {
+                        info!("⌨️ 会话重建：释放 {} 个残留按键/按钮", msgs.len());
+                    }
+                    for m in msgs {
+                        let _ = send_input_msg(&slot, m).await;
+                    }
+                    pressed_keys.clear();
+                    pressed_buttons.clear();
+                    pending = None;
+                }
                 tokio::select! {
                     m = rx.recv() => {
                         let Some(m) = m else { break };
+                        // 记录会话意图（重连后重放，不新增协议字段）
+                        intent_slot.lock().observe(&m);
+                        match &m {
+                            ControlMsg::KeyDown { k, mods } => {
+                                if !pressed_keys.iter().any(|x| x == k) {
+                                    pressed_keys.push(k.clone());
+                                }
+                                for md in mods {
+                                    if !pressed_keys.iter().any(|x| x == md) {
+                                        pressed_keys.push(md.clone());
+                                    }
+                                }
+                            }
+                            ControlMsg::KeyUp { k, .. } => {
+                                pressed_keys.retain(|x| x != k);
+                            }
+                            ControlMsg::MouseDown { b } => {
+                                if !pressed_buttons.contains(b) {
+                                    pressed_buttons.push(*b);
+                                }
+                            }
+                            ControlMsg::MouseUp { b } => {
+                                pressed_buttons.retain(|x| x != b);
+                            }
+                            _ => {}
+                        }
                         if is_continuous_input(&m) {
                             pending = Some(m);
                             continue;
@@ -1014,6 +1202,7 @@ async fn controller_session(
             &identity,
             &tofu_path,
             &stop,
+            intent.clone(),
         )
         .await;
         // 本次尝试的通道一律作废，避免输入继续往旧 DC 发
@@ -1064,6 +1253,7 @@ async fn controller_session_once(
     identity: &Identity,
     tofu_path: &std::path::PathBuf,
     stop: &Arc<std::sync::atomic::AtomicBool>,
+    intent: Arc<parking_lot::Mutex<SessionIntent>>,
 ) -> Result<()> {
     status(&sink, format!("连接 {} ...", cfg.server));
     let (ws, _resp) = crate::tls::connect_signaling(&cfg.server)
@@ -1124,6 +1314,7 @@ async fn controller_session_once(
                 if let Some(s) = session.take() {
                     warn!("🔌 连接断开 ({state})，清理会话");
                     s.teardown();
+                    s.notify_terms_closed(&sink);
                     status(&sink, "连接已断开，准备重连…");
                 }
                 *active_dc.lock() = ActiveDcs::default();
@@ -1171,9 +1362,10 @@ async fn controller_session_once(
                         if let Some(old) = session.take() {
                             warn!("收到 {from} 的重复 Incoming，先清理旧会话再重建");
                             old.teardown();
+                            old.notify_terms_closed(&sink);
                             *active_dc.lock() = ActiveDcs::default();
                         }
-                        match setup_controller(&out_tx, sink.clone(), from.clone(), active_dc.clone(), closed_tx.clone(), cfg.ice_servers.as_slice(), identity).await {
+                        match setup_controller(&out_tx, sink.clone(), from.clone(), active_dc.clone(), closed_tx.clone(), cfg.ice_servers.as_slice(), identity, intent.clone()).await {
                             Ok(s) => {
                                 session = Some(s);
                                 status(&sink, format!("已连接 {from}，等待画面..."));
@@ -1196,7 +1388,10 @@ async fn controller_session_once(
                                 error!("⚠️ answer 验签失败，中断会话");
                                 status(&sink, "⚠️ 对端身份验签失败，已中断");
                                 let _ = out_tx.send(WsMsg::SessionEnd { peer: peer_id, reason: "bad_signature".into() });
-                                if let Some(s) = session.take() { s.teardown(); }
+                                if let Some(s) = session.take() {
+                                    s.teardown();
+                                    s.notify_terms_closed(&sink);
+                                }
                                 *active_dc.lock() = ActiveDcs::default();
                                 remote_set = false;
                                 pending_ice.clear();
@@ -1237,6 +1432,7 @@ async fn controller_session_once(
                         status(&sink, format!("会话结束: {reason}"));
                         if let Some(s) = session.take() {
                             s.teardown();
+                            s.notify_terms_closed(&sink);
                         }
                         *active_dc.lock() = ActiveDcs::default();
                         remote_set = false;
@@ -1249,6 +1445,7 @@ async fn controller_session_once(
                         status(&sink, format!("会话结束: {reason}"));
                         if let Some(s) = session.take() {
                             s.teardown();
+                            s.notify_terms_closed(&sink);
                         }
                         *active_dc.lock() = ActiveDcs::default();
                         remote_set = false;
@@ -1277,6 +1474,7 @@ async fn controller_session_once(
 
     if let Some(s) = session.take() {
         s.teardown();
+        s.notify_terms_closed(&sink);
     }
     Ok(())
 }
@@ -1292,6 +1490,7 @@ async fn setup_controller(
     closed_tx: mpsc::UnboundedSender<(String, RTCPeerConnectionState)>,
     ice_servers: &[String],
     identity: &Identity,
+    intent: Arc<parking_lot::Mutex<SessionIntent>>,
 ) -> Result<Session> {
     let api = build_api();
     let pc = Arc::new(
@@ -1345,12 +1544,16 @@ async fn setup_controller(
     }
     let dc_term = pc.create_data_channel("term", term_dc_init()).await?;
     info!("🖥️ DataChannel 'term' 已创建（ordered + reliable）");
+    // 已打开的终端 sid：会话结束时补发 TermExit（终端不可恢复，UI 需清掉死标签页）
+    let term_sids: Arc<parking_lot::Mutex<std::collections::HashSet<u16>>> = Default::default();
     {
         let sink_t = sink.clone();
         let sink_o = sink.clone();
         let dc_t = dc_term.clone();
+        let sids_t = term_sids.clone();
         dc_term.on_message(Box::new(move |msg: DataChannelMessage| {
             let sink2 = sink_t.clone();
+            let sids = sids_t.clone();
             Box::pin(async move {
                 if msg.is_string {
                     return;
@@ -1363,6 +1566,7 @@ async fn setup_controller(
                         if let Some(a) = TERM_AUDIT.lock().clone() {
                             a.note_open(sid, cols, rows, &shell);
                         }
+                        sids.lock().insert(sid);
                         sink2(SessionEvent::TermOpened { sid })
                     }
                     crate::term::TermMsg::Data { sid, data } => {
@@ -1376,6 +1580,7 @@ async fn setup_controller(
                         if let Some(a) = TERM_AUDIT.lock().clone() {
                             a.note_exit(sid);
                         }
+                        sids.lock().remove(&sid);
                         sink2(SessionEvent::TermExit { sid, code })
                     }
                     crate::term::TermMsg::Err { sid, msg } => {
@@ -1412,32 +1617,33 @@ async fn setup_controller(
         // 顺带修一个生命周期 bug：旧实现把 playback 留在局部变量里，setup_controller
         // 返回时即 drop → AudioPlayback 的 Drop 会 pause 播放流，主控端实际听不到声音。
         // 现在句柄放进共享槽位，随 DC 回调存活。
-        let playback_slot: Arc<parking_lot::Mutex<Option<audio::AudioPlayback>>> =
-            Default::default();
-        let slot_open = playback_slot.clone();
+        //
+        // 音频解码器（Opus/PLC）与播放设备同生命周期：新会话 = 新解码器。
+        let recv_slot: Arc<parking_lot::Mutex<Option<audio::AudioReceiver>>> = Default::default();
+        let slot_open = recv_slot.clone();
         dc_audio.on_open(Box::new(move || {
             let slot = slot_open.clone();
             Box::pin(async move {
-                match tokio::task::spawn_blocking(audio::AudioPlayback::start).await {
-                    Ok(Ok(pb)) => {
+                match tokio::task::spawn_blocking(audio::AudioReceiver::start).await {
+                    Ok(Ok(rx)) => {
                         info!("🔊 音频播放已就绪");
-                        *slot.lock() = Some(pb);
+                        *slot.lock() = Some(rx);
                     }
                     Ok(Err(e)) => warn!("音频播放初始化失败，继续无音频会话: {e:#}"),
                     Err(e) => warn!("音频播放初始化任务失败: {e}"),
                 }
             })
         }));
-        let slot_msg = playback_slot.clone();
+        let slot_msg = recv_slot.clone();
         dc_audio.on_message(Box::new(move |msg: DataChannelMessage| {
             let slot = slot_msg.clone();
             Box::pin(async move {
                 if msg.is_string {
                     return;
                 }
-                let sink = slot.lock().as_ref().map(|p| p.sink().clone());
-                if let Some(sink) = sink {
-                    audio::feed_playback(&sink, &msg.data);
+                // feed 是同步的（解码 + 入缓冲），不会跨 await 持锁
+                if let Some(rx) = slot.lock().as_mut() {
+                    rx.feed(&msg.data);
                 }
             })
         }));
@@ -1491,6 +1697,12 @@ async fn setup_controller(
                         if caps.iter().any(|c| c == "term") {
                             TERM_PEER_OK.store(true, std::sync::atomic::Ordering::Relaxed);
                             maybe_term_ready(&sink2);
+                        }
+                        if caps.iter().any(|c| c == "audio-opus") {
+                            info!("🔈 对端支持 Opus 音频（本端{}）", if crate::audio_codec::opus_compiled() { "已启用" } else { "未启用，保持 PCM" });
+                        }
+                        if caps.iter().any(|c| c == "resume-v2") {
+                            info!("♻️ 对端支持会话恢复（resume-v2）：重连后将重放画质/显示器意图");
                         }
                     }
                     ControlMsg::Pong { t_ms } => {
@@ -1647,9 +1859,11 @@ async fn setup_controller(
     let dc_fwd = dc.clone();
     let slot_open = active_dc.clone();
     let slot_close = active_dc.clone();
+    let intent_open = intent.clone();
     dc.on_open(Box::new(move || {
         let dc_o = dc_fwd.clone();
         let slot = slot_open.clone();
+        let intent_o = intent_open.clone();
         Box::pin(async move {
             {
                 let mut g = slot.lock();
@@ -1657,12 +1871,27 @@ async fn setup_controller(
                 g.proto2 = false; // 新会话重新协商
                 g.peer_file = false;
             }
+            // 会话恢复：新会话的 ctrl 通道已开，通知输入转发任务补发松键/松按钮
+            bump_input_generation();
             let hello = ControlMsg::Hello {
                 proto: 2,
-                caps: CAPS.iter().map(|c| c.to_string()).collect(),
+                caps: capability_list(),
             };
             let _ = dc_o.send_text(hello.to_json()).await;
             info!("🤝 已发送能力协商 Hello(proto=2)");
+            // 会话恢复：重放用户意图（画质/显示器/分辨率），让重连后的画面与设置一致。
+            // 300ms 是给被控端 Hello 回包与 media 通道建立留的余量；这些消息本身
+            // 都是既有 ControlMsg，旧被控端同样能正确处理。
+            let replay = {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                intent_o.lock().replay()
+            };
+            if !replay.is_empty() {
+                info!("♻️ 会话恢复：重放 {} 条会话意图（画质/显示器/分辨率）", replay.len());
+                for m in replay {
+                    let _ = dc_o.send_text(m.to_json()).await;
+                }
+            }
         })
     }));
     dc.on_close(Box::new(move || {
@@ -1729,7 +1958,8 @@ async fn setup_controller(
         local.sdp.len()
     );
 
-    let session = Session::new(pc, tasks);
+    let mut session = Session::new(pc, tasks, false);
+    session.term_sids = term_sids;
     Ok(session)
 }
 
@@ -2083,6 +2313,9 @@ async fn setup_controlled(
     let media_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     #[cfg(feature = "desktop")]
     let pipeline_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // 本会话的音频编码协商结果（多主控端互不影响）
+    #[cfg(feature = "desktop")]
+    let audio_mode: AudioModeSlot = Default::default();
     pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
         let ts_open = ts.clone();
         // FnMut 闭包会被多次调用：先克隆出本次调用独占的槽位，再 move 进 async 块
@@ -2098,6 +2331,8 @@ async fn setup_controlled(
         let media_seen = media_seen.clone();
         #[cfg(feature = "desktop")]
         let pipeline_started = pipeline_started.clone();
+        #[cfg(feature = "desktop")]
+        let audio_mode = audio_mode.clone();
         Box::pin(async move {
             let label = dc.label().to_string();
             info!("📡 收到 DataChannel '{label}'");
@@ -2147,10 +2382,12 @@ async fn setup_controlled(
                     }));
 
                     // 控制消息处理
+                    let audio_mode_msg = audio_mode.clone();
                     dc.on_message(Box::new(move |msg: DataChannelMessage| {
                         let cap_slot3 = cap_slot.clone();
                         let stats_slot3 = stats_slot.clone();
                         let dc_cmd = dc_for_cmd.clone();
+                        let audio_mode3 = audio_mode_msg.clone();
                         Box::pin(async move {
                             if !msg.is_string { return; }
                             let Ok(s) = std::str::from_utf8(&msg.data) else { return; };
@@ -2158,9 +2395,19 @@ async fn setup_controlled(
                             match m {
                                 ControlMsg::Hello { proto, caps } => {
                                     info!("🤝 主控端能力协商: proto={proto} caps={caps:?}");
+                                    // 音频编码按"双方都支持"决定：旧主控端没有 audio-opus，
+                                    // 继续发 16kHz 裸 PCM（行为完全不变）。
+                                    let peer_opus = caps.iter().any(|c| c == "audio-opus");
+                                    let codec = crate::audio_codec::choose_codec(
+                                        crate::audio_codec::opus_compiled(),
+                                        peer_opus,
+                                    );
+                                    let mode = if codec == crate::audio_codec::Codec::Opus { AUDIO_MODE_OPUS } else { AUDIO_MODE_PCM };
+                                    audio_mode3.store(mode, std::sync::atomic::Ordering::Relaxed);
+                                    info!("🔈 音频编码协商结果: {}", codec.name());
                                     let hello = ControlMsg::Hello {
                                         proto: 2,
-                                        caps: CAPS.iter().map(|c| c.to_string()).collect(),
+                                        caps: capability_list(),
                                     };
                                     let _ = dc_cmd.send_text(hello.to_json()).await;
                                 }
@@ -2199,6 +2446,11 @@ async fn setup_controlled(
                                         );
                                         tracing::debug!(
                                             "📉 反馈: fps={recv_fps:.1} 丢帧={lost_frames} rtt={rtt_ms:.0}ms 抖动={jitter_ms:.1}ms"
+                                        );
+                                        // 音频码率/带内 FEC 与视频共用同一份网络画像
+                                        crate::audio::set_network_hint(
+                                            permille,
+                                            goodput_kbps.max(0.0) as u32,
                                         );
                                     }
                                 }
@@ -2398,15 +2650,39 @@ async fn setup_controlled(
             } else if label == "audio" {
                 #[cfg(feature = "desktop")]
                 {
-                    let audio_slot: Arc<parking_lot::Mutex<Option<audio::AudioCapture>>> = Default::default();
+                    let audio_slot: Arc<parking_lot::Mutex<Option<audio::AudioCaptureHandle>>> = Default::default();
                     let dc_audio = dc.clone();
+                    let audio_mode_open = audio_mode.clone();
                     dc.on_open(Box::new(move || {
                         let dc_capture = dc_audio.clone();
                         let slot = audio_slot.clone();
+                        let am = audio_mode_open.clone();
                         Box::pin(async move {
-                            match audio::AudioCapture::start(dc_capture) {
-                                Ok(cap) => { info!("🎙️ 音频采集已启动"); *slot.lock() = Some(cap); }
-                                Err(e) => warn!("音频采集启动失败（会话继续无音频）: {e:#}"),
+                            // 主控端的 Hello 可能晚于 audio 通道打开：最多等 800ms 再决定
+                            // 编码格式（超时按旧协议发裸 PCM，保证与旧主控端兼容）。
+                            let mut mode = am.load(std::sync::atomic::Ordering::Relaxed);
+                            let mut waited = 0u32;
+                            while mode == AUDIO_MODE_UNKNOWN && waited < 800 {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                waited += 50;
+                                mode = am.load(std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let codec = if mode == AUDIO_MODE_OPUS {
+                                crate::audio_codec::Codec::Opus
+                            } else {
+                                crate::audio_codec::Codec::Pcm16
+                            };
+                            let source = audio::source_from_env();
+                            match audio::start_capture(dc_capture, codec, source) {
+                                Ok(cap) => {
+                                    info!(
+                                        "🎙️ 音频已启动: 源={} 编码={}",
+                                        cap.source.name(),
+                                        cap.codec.name()
+                                    );
+                                    *slot.lock() = Some(cap);
+                                }
+                                Err(e) => warn!("音频启动失败（会话继续无音频）: {e:#}"),
                             }
                         })
                     }));
@@ -2458,6 +2734,18 @@ async fn setup_controlled(
                             }
                         })
                     }));
+                    // 通道关闭 = 会话结束：主动关掉所有 TCP 连接，避免隧道目标端
+                    // 连接一直挂着（主控端重连后会重新发 OPEN）。
+                    let host_close = host.clone();
+                    dc.on_close(Box::new(move || {
+                        let h = host_close.clone();
+                        Box::pin(async move {
+                            let n = h.close_all();
+                            if n > 0 {
+                                info!("🔌 隧道通道关闭，已释放 {n} 条连接");
+                            }
+                        })
+                    }));
                 }
             }
         })
@@ -2484,7 +2772,7 @@ async fn setup_controlled(
         local.sdp.len()
     );
 
-    Ok(Session::new(pc, tasks))
+    Ok(Session::new(pc, tasks, true))
 }
 
 // ============================================================
@@ -2656,10 +2944,71 @@ mod tests {
     fn file_dc_requires_peer_capability() {
         // 关键回归：旧被控端会自动 ACK 打开 "file" 通道但根本不读，
         // 若默认就走 file 通道，文件会静默丢进黑洞。必须由 Hello 能力协商开启。
-        assert!(CAPS.contains(&"file-dc"));
+        assert!(capability_list().iter().any(|c| c == "file-dc"));
         let d = ActiveDcs::default();
         assert!(!d.peer_file, "新会话未协商前不得启用 file 通道");
         assert!(d.file.is_none());
         assert!(d.input_target().is_none(), "无通道时发送应失败而不是 panic");
+    }
+
+    #[test]
+    fn capability_list_is_backward_compatible() {
+        let caps = capability_list();
+        // 原有能力一个都不能少（旧对端靠这些字符串判断行为差异）
+        for base in BASE_CAPS {
+            assert!(caps.iter().any(|c| c == base), "缺少基础能力 {base}");
+        }
+        // 会话恢复能力必须始终声明
+        assert!(caps.iter().any(|c| c == "resume-v2"));
+        // 未启用 opus 构建不得声明 audio-opus（否则会被对端当作会发 Opus）
+        if !crate::audio_codec::opus_compiled() {
+            assert!(!caps.iter().any(|c| c == "audio-opus"));
+        }
+        // 能力列表里不应出现空串/重复（重复会让对端解析困惑）
+        let mut seen = std::collections::HashSet::new();
+        for c in &caps {
+            assert!(!c.is_empty());
+            assert!(seen.insert(c.clone()), "能力重复: {c}");
+        }
+    }
+
+    #[test]
+    fn session_intent_replays_in_stable_order() {
+        let mut intent = SessionIntent::default();
+        assert!(intent.replay().is_empty(), "未设置意图时不应重放任何消息");
+        intent.observe(&ControlMsg::SwitchMonitor { index: 2 });
+        intent.observe(&ControlMsg::SetQuality {
+            level: "high".into(),
+            bitrate_kbps: 4000,
+            max_width: 1920,
+        });
+        intent.observe(&ControlMsg::SetResolution {
+            width: 2560,
+            height: 1440,
+        });
+        // 输入类消息不进入意图
+        intent.observe(&ControlMsg::MouseMove { x: 1, y: 2 });
+        let msgs = intent.replay();
+        assert_eq!(msgs.len(), 3);
+        // 顺序固定：画质 → 显示器 → 分辨率
+        assert!(matches!(msgs[0], ControlMsg::SetQuality { .. }));
+        assert!(matches!(msgs[1], ControlMsg::SwitchMonitor { index: 2 }));
+        assert!(matches!(msgs[2], ControlMsg::SetResolution { .. }));
+        // 重复设置同一状态只保留最后一次
+        intent.observe(&ControlMsg::SwitchMonitor { index: 0 });
+        let msgs = intent.replay();
+        assert!(matches!(msgs[1], ControlMsg::SwitchMonitor { index: 0 }));
+    }
+
+    #[test]
+    fn release_inputs_covers_keys_and_buttons() {
+        let msgs = release_inputs(&["Control".into(), "a".into()], &[0, 2]);
+        assert_eq!(msgs.len(), 4);
+        assert!(matches!(&msgs[0], ControlMsg::KeyUp { k, .. } if k == "Control"));
+        assert!(matches!(&msgs[1], ControlMsg::KeyUp { k, .. } if k == "a"));
+        assert!(matches!(&msgs[2], ControlMsg::MouseUp { b: 0 }));
+        assert!(matches!(&msgs[3], ControlMsg::MouseUp { b: 2 }));
+        // 空状态不产生消息（避免每次重连都往对端灌无效帧）
+        assert!(release_inputs(&[], &[]).is_empty());
     }
 }

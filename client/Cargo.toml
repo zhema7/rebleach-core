@@ -29,6 +29,15 @@ default = ["desktop"]
 desktop = ["dep:enigo", "dep:winit", "dep:softbuffer", "dep:windows", "dep:openh264", "dep:cpal", "dep:clap"]
 # Android 端：纯 Rust 核心 + JNI 桥，平台能力（MediaProjection/MediaCodec/无障碍）由 Kotlin 提供
 android = ["dep:jni"]
+# === 可选：Opus 音频编解码 ===
+# 直接调用 libopus 的 C ABI（不引入新 crate，Cargo.lock 不变）。
+# 需要链接期能解析 `opus`：Windows 放 opus.lib + opus.dll，Linux 装 libopus-dev。
+# 未开启时音频自动退回 16kHz 裸 PCM，且 Hello 里不声明 audio-opus 能力。
+opus = []
+# === 可选：Windows 硬件 H.264 编码（Media Foundation MFT）===
+# 默认关闭：该路径使用大量 MF COM 接口，必须在 Windows 真机上 cargo check/运行验证。
+# 开启后 video.rs 会"硬编优先，失败自动回退 openh264"。
+hw-h264 = []
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -81,6 +90,11 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    # WASAPI loopback（系统声音采集）：IAudioClient / IMMDeviceEnumerator / CoCreateInstance
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    # Media Foundation（--features hw-h264 时才实际使用；常驻启用不产生额外依赖）
+    "Win32_Media_MediaFoundation",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_System_Threading",

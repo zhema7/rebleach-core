@@ -148,6 +148,17 @@ mod host {
             let _ = w.send(bytes::Bytes::from(m.encode()));
         }
 
+        /// 关闭全部隧道连接（会话结束/DC 关闭时调用）
+        ///
+        /// 返回释放的连接数。主控端重连后会重新发 OPEN，旧连接必须在这里断掉，
+        /// 否则目标服务端会残留半开连接（尤其在 ssh 端口转发场景）。
+        pub fn close_all(&self) -> usize {
+            let mut g = self.conns.lock();
+            let n = g.len();
+            g.clear();
+            n
+        }
+
         /// 数据帧：队列满时等待，绝不丢字节
         async fn send_data(&self, m: TunnelMsg) -> bool {
             let Some(w) = self.writer.as_ref() else {
