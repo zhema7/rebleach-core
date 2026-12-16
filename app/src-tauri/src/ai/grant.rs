@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -174,11 +175,12 @@ impl fmt::Display for GrantError {
 
 impl std::error::Error for GrantError {}
 
-/// Grant 存储接口。生产实现可以接服务端 grants 表；本模块只提供内存实现。
+/// Grant 存储接口。默认实现落盘到用户数据目录；服务端 grants 表接线后可替换。
 pub trait GrantStore: Send + Sync {
     fn get(&self, task_id: &str) -> Option<Arc<TaskGrant>>;
     fn put(&self, grant: TaskGrant);
     fn revoke(&self, task_id: &str) -> bool;
+    fn snapshot(&self) -> Vec<TaskGrant>;
 }
 
 #[derive(Default)]
@@ -197,14 +199,6 @@ impl InMemoryGrantStore {
             .values()
             .find(|grant| grant.client_id.as_deref() == Some(client_id) && !grant.revoked)
             .cloned()
-    }
-
-    pub fn snapshot(&self) -> Vec<TaskGrant> {
-        self.grants
-            .lock()
-            .values()
-            .map(|grant| grant.as_ref().clone())
-            .collect()
     }
 }
 
@@ -228,6 +222,133 @@ impl GrantStore for InMemoryGrantStore {
         } else {
             false
         }
+    }
+
+    fn snapshot(&self) -> Vec<TaskGrant> {
+        self.grants
+            .lock()
+            .values()
+            .map(|grant| grant.as_ref().clone())
+            .collect()
+    }
+}
+
+/// 过期记录在文件里保留的宽限期：过期后仍能向审计解释“为什么拒绝”，
+/// 超过宽限期才真正清理，避免历史任务突然“无授权”而变宽松。
+const EXPIRY_GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const GRANT_FILE: &str = "agent-grants.json";
+
+/// 文件落盘的 Grant 存储（`<配置目录>/agent-grants.json`）。
+///
+/// 写入采用「临时文件 + rename」避免半写损坏；读取失败时退化为空集合，
+/// 不会因为一个坏文件阻止智能体启动。
+pub struct FileGrantStore {
+    path: PathBuf,
+    grants: Mutex<HashMap<String, Arc<TaskGrant>>>,
+}
+
+impl FileGrantStore {
+    pub fn open(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let grants = load_grants(&path);
+        Self {
+            path,
+            grants: Mutex::new(grants),
+        }
+    }
+
+    /// 用户数据目录下的默认路径，由宿主在启动时创建一次。
+    pub fn open_default() -> Result<Self, String> {
+        let dir = crate::ctlcfg::config_dir()?;
+        Ok(Self::open(dir.join(GRANT_FILE)))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 清理过期超过宽限期的记录，返回清理数量。调用方可按天/启动时触发。
+    pub fn purge_expired(&self, now_ms: i64) -> usize {
+        let mut grants = self.grants.lock();
+        let before = grants.len();
+        grants.retain(|_, grant| {
+            grant
+                .expires_at_ms
+                .is_none_or(|expires| now_ms.saturating_sub(expires) < EXPIRY_GRACE_MS)
+        });
+        let removed = before - grants.len();
+        if removed > 0 {
+            persist_grants(&self.path, &grants);
+        }
+        removed
+    }
+
+    /// 当前内存快照克隆；测试与 UI 使用。
+    pub fn reload(&self) -> usize {
+        let loaded = load_grants(&self.path);
+        let count = loaded.len();
+        *self.grants.lock() = loaded;
+        count
+    }
+}
+
+impl GrantStore for FileGrantStore {
+    fn get(&self, task_id: &str) -> Option<Arc<TaskGrant>> {
+        // 过期/撤销的记录仍返回，让 `TaskGrant::check` 给出明确的 Expired/Revoked，
+        // 而不是让调用方误以为“没有授权 = 不限制”。
+        self.grants.lock().get(task_id).cloned()
+    }
+
+    fn put(&self, grant: TaskGrant) {
+        let mut grants = self.grants.lock();
+        grants.insert(grant.task_id.clone(), Arc::new(grant));
+        persist_grants(&self.path, &grants);
+    }
+
+    fn revoke(&self, task_id: &str) -> bool {
+        let mut grants = self.grants.lock();
+        let Some(existing) = grants.get(task_id) else {
+            return false;
+        };
+        let mut next = existing.as_ref().clone();
+        next.revoked = true;
+        grants.insert(task_id.to_string(), Arc::new(next));
+        persist_grants(&self.path, &grants);
+        true
+    }
+
+    fn snapshot(&self) -> Vec<TaskGrant> {
+        self.grants
+            .lock()
+            .values()
+            .map(|grant| grant.as_ref().clone())
+            .collect()
+    }
+}
+
+fn load_grants(path: &Path) -> HashMap<String, Arc<TaskGrant>> {
+    let Ok(raw) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    let list: Vec<TaskGrant> = serde_json::from_slice(&raw).unwrap_or_default();
+    list.into_iter()
+        .map(|grant| (grant.task_id.clone(), Arc::new(grant)))
+        .collect()
+}
+
+/// 原子写：先写临时文件再 rename，避免进程崩溃留下半个 JSON。
+fn persist_grants(path: &Path, grants: &HashMap<String, Arc<TaskGrant>>) {
+    let mut values: Vec<&TaskGrant> = grants.values().map(|grant| grant.as_ref()).collect();
+    values.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    let Ok(data) = serde_json::to_vec_pretty(&values) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &data).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -312,5 +433,88 @@ mod tests {
         assert!(store.get("t1").unwrap().revoked);
         assert!(store.get_for_client("client-a").is_none());
         assert!(!store.revoke("missing"));
+    }
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "rebleach-grant-{tag}-{}.json",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn file_store_survives_restart() {
+        let path = temp_path("restart");
+        {
+            let store = FileGrantStore::open(&path);
+            let mut grant = TaskGrant::unbounded("t1", Some("client-a".into()));
+            grant.allowed_tools = Some(vec!["rb_screenshot".into()]);
+            grant.expires_at_ms = Some(9_999_999_999_999);
+            store.put(grant);
+        }
+        let reopened = FileGrantStore::open(&path);
+        let grant = reopened.get("t1").expect("重启后应恢复授权");
+        assert_eq!(grant.task_id, "t1");
+        assert_eq!(grant.client_id.as_deref(), Some("client-a"));
+        assert_eq!(
+            grant.allowed_tools,
+            Some(vec!["rb_screenshot".to_string()])
+        );
+        assert!(reopened.snapshot().len() == 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn file_store_revoke_persists() {
+        let path = temp_path("revoke");
+        {
+            let store = FileGrantStore::open(&path);
+            store.put(TaskGrant::unbounded("t1", None));
+            assert!(store.revoke("t1"));
+        }
+        let reopened = FileGrantStore::open(&path);
+        let grant = reopened.get("t1").unwrap();
+        assert!(grant.revoked);
+        assert!(matches!(
+            grant.check("rb_click", Risk::Read, &target(), 0),
+            Err(GrantError::Revoked)
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn file_store_purges_only_long_expired_grants() {
+        let path = temp_path("purge");
+        let store = FileGrantStore::open(&path);
+        let mut expired = TaskGrant::unbounded("old", None);
+        expired.expires_at_ms = Some(1_000);
+        store.put(expired);
+        store.put(TaskGrant::unbounded("live", None));
+
+        let now = 1_000 + EXPIRY_GRACE_MS - 1;
+        assert_eq!(store.purge_expired(now), 0);
+        assert!(store.get("old").is_some());
+
+        assert_eq!(store.purge_expired(1_000 + EXPIRY_GRACE_MS + 1), 1);
+        assert!(store.get("old").is_none());
+        assert!(store.get("live").is_some());
+
+        // 清理结果同样落盘。
+        let reopened = FileGrantStore::open(&path);
+        assert!(reopened.get("old").is_none());
+        assert!(reopened.get("live").is_some());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn file_store_tolerates_corrupt_file() {
+        let path = temp_path("corrupt");
+        std::fs::write(&path, b"{not-json").unwrap();
+        let store = FileGrantStore::open(&path);
+        assert!(store.get("t1").is_none());
+        // 仍然可以正常写入新授权。
+        store.put(TaskGrant::unbounded("t1", None));
+        assert!(FileGrantStore::open(&path).get("t1").is_some());
+        let _ = std::fs::remove_file(path);
     }
 }

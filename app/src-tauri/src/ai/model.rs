@@ -60,7 +60,7 @@ impl ModelRunner {
             settings: self.settings.clone(),
             shots_dir,
             target: super::target::ExecutionTarget::Foreground,
-            seat: None,
+            router: super::target::TargetRouter::default(),
             grant: None,
             approval: super::ApprovalMode::Runtime,
         };

@@ -1191,8 +1191,8 @@ pub fn run() {
                     shots_dir: ctlcfg::config_dir()?.join("agent-shots"),
                     token: token.clone(),
                     client_id: uuid::Uuid::new_v4().simple().to_string(),
-                    grants: Arc::new(crate::ai::grant::InMemoryGrantStore::new()),
-                    seat: None,
+                    grants: crate::ai::platform::default_grant_store(),
+                    router: crate::ai::platform::default_router(),
                     target: Arc::new(parking_lot::Mutex::new(
                         crate::ai::target::ExecutionTarget::Foreground,
                     )),

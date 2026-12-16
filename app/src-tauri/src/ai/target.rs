@@ -65,10 +65,12 @@ pub struct SeatTarget {
     pub id: String,
 }
 
-/// Seat 的实现形态。Windows 侧后续可对应隐藏桌面或 Child Session。
+/// Seat 的实现形态。Windows 侧对应窗口级（WGC）、隐藏桌面或 Child Session。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeatKind {
+    /// L1：只操作单个窗口，不抬窗、不移动真实指针。
+    Window,
     HiddenDesktop,
     ChildSession,
     HeadlessSession,
@@ -147,6 +149,16 @@ pub enum SeatAction {
     Wait {
         ms: u64,
     },
+    /// 在目标执行面内执行命令（L2 子会话内启动程序/查询；L1 窗口不支持）。
+    Exec {
+        command: String,
+        #[serde(default = "default_exec_timeout")]
+        timeout_secs: u64,
+    },
+}
+
+fn default_exec_timeout() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,26 +238,66 @@ impl SeatSession for UnavailableSeat {
     }
 }
 
+/// L1：按窗口创建执行面。Windows 用 WGC `CreateForWindow` 采集 + 窗口消息注入；
+/// 其他平台没有实现，`TargetRouter` 会明确报错而不是回退前台。
+pub trait WindowOpener: Send + Sync {
+    fn open(&self, target: &WindowTarget) -> Result<Arc<dyn SeatSession>, String>;
+}
+
 /// 把任务目标解析为可执行面。后续 L1/L2 只需在这里接具体实现。
 pub enum ResolvedTarget {
     Foreground,
-    Window(WindowTarget),
+    /// L1 窗口级：不抬窗、不移动真实指针。
+    Window(Arc<dyn SeatSession>),
+    /// L2 后台会话。
     Seat(Arc<dyn SeatSession>),
 }
 
+/// 目标路由：持有 L2 Seat 与 L1 窗口工厂，二者都没有时对应目标明确失败。
+#[derive(Clone, Default)]
 pub struct TargetRouter {
     seat: Option<Arc<dyn SeatSession>>,
+    window: Option<Arc<dyn WindowOpener>>,
 }
 
 impl TargetRouter {
     pub fn new(seat: Option<Arc<dyn SeatSession>>) -> Self {
-        Self { seat }
+        Self { seat, window: None }
+    }
+
+    pub fn with_window_opener(mut self, opener: Arc<dyn WindowOpener>) -> Self {
+        self.window = Some(opener);
+        self
+    }
+
+    /// 注入的 L2 Seat（`rb_seat_*` 使用）。
+    pub fn seat(&self) -> Option<&Arc<dyn SeatSession>> {
+        self.seat.as_ref()
+    }
+
+    pub fn seat_status(&self) -> Option<SeatStatus> {
+        self.seat.as_ref().map(|seat| seat.status())
+    }
+
+    /// L1 后端是否已接线（UI/审计展示用）。
+    pub fn window_wired(&self) -> bool {
+        self.window.is_some()
+    }
+
+    pub fn window_session(&self, target: &WindowTarget) -> Result<Arc<dyn SeatSession>, String> {
+        let opener = self.window.as_ref().ok_or_else(|| {
+            format!(
+                "窗口执行面 hwnd={} 尚未接线（L1 WindowOpener 未注入）",
+                target.hwnd
+            )
+        })?;
+        opener.open(target)
     }
 
     pub fn resolve(&self, target: &ExecutionTarget) -> Result<ResolvedTarget, String> {
         match target {
             ExecutionTarget::Foreground => Ok(ResolvedTarget::Foreground),
-            ExecutionTarget::Window(w) => Ok(ResolvedTarget::Window(w.clone())),
+            ExecutionTarget::Window(w) => Ok(ResolvedTarget::Window(self.window_session(w)?)),
             ExecutionTarget::Seat(s) => {
                 let seat = self.seat.clone().ok_or_else(|| {
                     format!("后台执行面 {} 尚未接线（L2 SeatSession 未注入）", s.id)
@@ -260,6 +312,17 @@ impl TargetRouter {
                 Ok(ResolvedTarget::Seat(seat))
             }
         }
+    }
+
+    /// 非前台目标对应的执行面；前台返回 `Ok(None)`。
+    pub fn session_for(
+        &self,
+        target: &ExecutionTarget,
+    ) -> Result<Option<Arc<dyn SeatSession>>, String> {
+        Ok(match self.resolve(target)? {
+            ResolvedTarget::Foreground => None,
+            ResolvedTarget::Window(session) | ResolvedTarget::Seat(session) => Some(session),
+        })
     }
 }
 
@@ -336,5 +399,60 @@ mod tests {
                 .resolve(&ExecutionTarget::Seat(SeatTarget { id: "other".into() }))
                 .is_err()
         );
+    }
+
+    struct FakeWindowOpener;
+
+    impl WindowOpener for FakeWindowOpener {
+        fn open(&self, target: &WindowTarget) -> Result<Arc<dyn SeatSession>, String> {
+            Ok(Arc::new(UnavailableSeat::new(
+                format!("window-{}", target.hwnd),
+                SeatKind::Window,
+                "stub",
+            )))
+        }
+    }
+
+    #[test]
+    fn router_rejects_window_without_backend() {
+        let router = TargetRouter::new(None);
+        assert!(!router.window_wired());
+        let err = router
+            .resolve(&ExecutionTarget::Window(WindowTarget {
+                hwnd: 42,
+                pid: None,
+                title: None,
+            }))
+            .err()
+            .unwrap();
+        assert!(err.contains("L1 WindowOpener"));
+        assert!(router.session_for(&ExecutionTarget::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn router_opens_window_session() {
+        let router = TargetRouter::new(None).with_window_opener(Arc::new(FakeWindowOpener));
+        assert!(router.window_wired());
+        let session = router
+            .session_for(&ExecutionTarget::Window(WindowTarget {
+                hwnd: 42,
+                pid: None,
+                title: None,
+            }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.id(), "window-42");
+        assert_eq!(session.kind(), SeatKind::Window);
+        match router
+            .resolve(&ExecutionTarget::Window(WindowTarget {
+                hwnd: 42,
+                pid: None,
+                title: None,
+            }))
+            .unwrap()
+        {
+            ResolvedTarget::Window(_) => {}
+            _ => panic!("应解析为 Window"),
+        }
     }
 }

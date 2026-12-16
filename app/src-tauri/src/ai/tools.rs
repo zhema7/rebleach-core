@@ -308,17 +308,22 @@ impl Tools {
     }
 
     pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Result<Value, String> {
-        if !ctx.target.is_foreground() && is_foreground_only(name) {
-            return Err(format!(
-                "目标 {} 尚未接入该工具的执行面；L1/L2 接线前请使用 rb_target / rb_seat_observe / rb_seat_start / rb_seat_stop，或切回前台目标",
-                ctx.target.label()
-            ));
-        }
         let risk = Self::risk(name, &args);
         let summary = action_summary(name, &args);
         ctx.approve(name, risk, summary, args.clone()).await?;
         // 审批后再串行执行，避免多个已批准的鼠标/命令动作交错。
         let _operation_guard = ctx.runtime.lock_operation().await;
+
+        // 非前台目标由窗口/Seat 执行面自己完成观察与动作；不支持的工具显式报错。
+        if !ctx.target.is_foreground() && !is_target_tool(name) {
+            return match call_on_target(ctx, name, &args).await? {
+                Some(value) => Ok(value),
+                None => Err(format!(
+                    "目标 {} 不支持工具 {name}；可用 rb_target / rb_seat_* 查看状态，或切回前台目标",
+                    ctx.target.label()
+                )),
+            };
+        }
 
         match name {
             "rb_status" => Ok(json!({
@@ -345,19 +350,20 @@ impl Tools {
                         "revoked": grant.revoked,
                     })
                 });
-                let seat = ctx.seat.as_ref().map(|seat| seat.status());
+                let seat = ctx.router.seat_status();
                 Ok(json!({
                     "target": ctx.target,
                     "approval": format!("{:?}", ctx.approval),
                     "grant": grant,
                     "seat": seat,
-                    "note": "Seat 未注入时 L2 操作会明确失败，不会静默回退前台。"
+                    "window_wired": ctx.router.window_wired(),
+                    "note": "Seat/窗口未接线时 L1/L2 操作会明确失败，不会静默回退前台。"
                 }))
             }
             "rb_seat_start" => {
                 let seat = ctx
-                    .seat
-                    .as_ref()
+                    .router
+                    .seat()
                     .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
                 let kind = match args
                     .get("kind")
@@ -366,6 +372,7 @@ impl Tools {
                 {
                     "hidden_desktop" => super::target::SeatKind::HiddenDesktop,
                     "headless_session" => super::target::SeatKind::HeadlessSession,
+                    "window" => super::target::SeatKind::Window,
                     _ => super::target::SeatKind::ChildSession,
                 };
                 let status = seat
@@ -385,8 +392,8 @@ impl Tools {
             }
             "rb_seat_observe" => {
                 let seat = ctx
-                    .seat
-                    .as_ref()
+                    .router
+                    .seat()
                     .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
                 let max_width = args
                     .get("max_width")
@@ -406,8 +413,8 @@ impl Tools {
             }
             "rb_seat_stop" => {
                 let seat = ctx
-                    .seat
-                    .as_ref()
+                    .router
+                    .seat()
                     .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
                 seat.stop().await?;
                 Ok(json!({ "status": "stopped", "seat": seat.status() }))
@@ -671,20 +678,124 @@ fn accepted(action: &str, extra: Value) -> Value {
     v
 }
 
-fn is_foreground_only(name: &str) -> bool {
+/// 这些工具本身描述“目标/授权/Seat 状态”，任何目标下都可调用。
+fn is_target_tool(name: &str) -> bool {
     matches!(
         name,
-        "rb_screenshot"
-            | "rb_click"
-            | "rb_move"
-            | "rb_scroll"
-            | "rb_type"
-            | "rb_key"
-            | "rb_switch_monitor"
-            | "rb_clipboard_get"
-            | "rb_clipboard_set"
-            | "rb_exec"
+        "rb_target" | "rb_seat_start" | "rb_seat_observe" | "rb_seat_stop"
     )
+}
+
+/// 非前台目标：把观察/动作转给窗口或 Seat 执行面。
+///
+/// 返回 `Ok(None)` 表示该工具无法在远端执行面上完成（例如 rb_exec、剪贴板），
+/// 调用方必须显式报错，绝不能悄悄回退到前台桌面。
+async fn call_on_target(
+    ctx: &ToolContext,
+    name: &str,
+    args: &Value,
+) -> Result<Option<Value>, String> {
+    let Some(session) = ctx.router.session_for(&ctx.target)? else {
+        return Ok(None);
+    };
+    let action = match name {
+        "rb_screenshot" => {
+            let max_width = args
+                .get("max_width")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1280)
+                .clamp(640, 1920) as u32;
+            let observation = session.observe(max_width).await?;
+            let path = match observation.image_base64.as_deref() {
+                Some(b64) => {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .unwrap_or_default();
+                    Some(save_shot(&ctx.shots_dir, &bytes)?)
+                }
+                None => None,
+            };
+            return Ok(Some(json!({
+                "path": path,
+                "mime": observation.mime,
+                "image_base64": observation.image_base64,
+                "width": observation.width,
+                "height": observation.height,
+                "active_window": observation.active_window,
+                "target": ctx.target,
+                "after_action": true,
+                "note": "这是目标执行面返回的画面；坐标以该图片左上角为原点。",
+            })));
+        }
+        "rb_click" => {
+            let x = require_u32(args, "x")?;
+            let y = require_u32(args, "y")?;
+            let button = args
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left")
+                .to_string();
+            super::target::SeatAction::Click { x, y, button }
+        }
+        "rb_exec" => {
+            let command = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少 command")?
+                .to_string();
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30)
+                .clamp(1, 120);
+            let result = session
+                .act(super::target::SeatAction::Exec {
+                    command,
+                    timeout_secs,
+                })
+                .await?;
+            return Ok(Some(json!({
+                "output": result.detail,
+                "target": ctx.target,
+                "note": "命令在目标执行面内执行，输出为 stdout+stderr 合并结果。",
+            })));
+        }
+        "rb_move" => {
+            let x = require_u32(args, "x")?;
+            let y = require_u32(args, "y")?;
+            super::target::SeatAction::Move { x, y }
+        }
+        "rb_scroll" => {
+            let dy = args.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if !(-20..=20).contains(&dy) {
+                return Err("dy 必须在 -20 到 20 之间".into());
+            }
+            super::target::SeatAction::Scroll { dy }
+        }
+        "rb_type" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少 text")?
+                .to_string();
+            super::target::SeatAction::Type { text }
+        }
+        "rb_key" => {
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少 key")?
+                .to_string();
+            super::target::SeatAction::Key { key }
+        }
+        _ => return Ok(None),
+    };
+    let result = session.act(action).await?;
+    wait_after_action().await;
+    Ok(Some(accepted(
+        name.trim_start_matches("rb_"),
+        json!({ "ok": result.ok, "detail": result.detail, "target": ctx.target }),
+    )))
 }
 
 pub(crate) fn action_summary(name: &str, args: &Value) -> String {
@@ -787,4 +898,322 @@ pub fn settings_with_mode(mut s: AiSettings, mode: Option<String>) -> AiSettings
         s.permission_mode = super::PermissionMode::parse(&mode);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::audit::NullSink;
+    use crate::ai::grant::{TargetMode, TaskGrant};
+    use crate::ai::target::{
+        ExecutionTarget, SeatKind, SeatObservation, SeatSession, SeatState, SeatStatus, SeatTarget,
+        TargetRouter, WindowOpener, WindowTarget,
+    };
+    use crate::ai::{ApprovalMode, AgentRuntime, AiSettings, ToolContext};
+    use async_trait::async_trait;
+    use std::sync::Arc;
+
+    struct StubSession;
+
+    #[async_trait]
+    impl AgentSession for StubSession {
+        fn peer_id(&self) -> Option<String> {
+            Some("device-1".into())
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+
+        fn monitors(&self) -> Vec<MonitorDesc> {
+            Vec::new()
+        }
+
+        fn last_frame(&self) -> Option<FrameInfo> {
+            None
+        }
+
+        async fn send_control(&self, _msg: ControlMsg) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn request_keyframe(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn screenshot(&self, _max_width: u32) -> Result<ObservedFrame, String> {
+            Err("前台截图不应在目标执行面测试中调用".into())
+        }
+
+        fn map_screenshot_point(&self, x: u32, y: u32) -> Result<(u32, u32), String> {
+            Ok((x, y))
+        }
+
+        fn invalidate_visual(&self) {}
+
+        async fn set_clipboard(&self, _text: String) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn remote_clipboard(&self) -> Option<String> {
+            None
+        }
+
+        async fn exec(&self, _command: &str, _timeout: Duration) -> Result<TermOutput, String> {
+            Err("前台终端不应在目标执行面测试中调用".into())
+        }
+    }
+
+    /// 记录动作的假执行面，用来验证 L1/L2 路由与工具映射。
+    struct FakeSeat {
+        id: String,
+        kind: SeatKind,
+        state: Mutex<SeatState>,
+        actions: Mutex<Vec<super::super::target::SeatAction>>,
+    }
+
+    impl FakeSeat {
+        fn new(id: &str, kind: SeatKind) -> Arc<Self> {
+            Arc::new(Self {
+                id: id.into(),
+                kind,
+                state: Mutex::new(SeatState::Stopped),
+                actions: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn take_actions(&self) -> Vec<super::super::target::SeatAction> {
+            std::mem::take(&mut *self.actions.lock())
+        }
+    }
+
+    #[async_trait]
+    impl SeatSession for FakeSeat {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn kind(&self) -> SeatKind {
+            self.kind
+        }
+
+        fn status(&self) -> SeatStatus {
+            SeatStatus {
+                id: self.id.clone(),
+                kind: self.kind,
+                state: *self.state.lock(),
+                session_id: None,
+                user_visible: false,
+                detail: "fake".into(),
+            }
+        }
+
+        async fn start(&self, _request: super::super::target::SeatStartRequest) -> Result<SeatStatus, String> {
+            *self.state.lock() = SeatState::Ready;
+            Ok(self.status())
+        }
+
+        async fn stop(&self) -> Result<(), String> {
+            *self.state.lock() = SeatState::Stopped;
+            Ok(())
+        }
+
+        async fn observe(&self, _max_width: u32) -> Result<SeatObservation, String> {
+            Ok(SeatObservation {
+                capture_id: "capture-1".into(),
+                width: 12,
+                height: 8,
+                mime: "image/jpeg".into(),
+                image_base64: Some("aGVsbG8=".into()),
+                active_window: Some("Notepad".into()),
+            })
+        }
+
+        async fn act(
+            &self,
+            action: super::super::target::SeatAction,
+        ) -> Result<super::super::target::SeatActionResult, String> {
+            self.actions.lock().push(action);
+            Ok(super::super::target::SeatActionResult {
+                ok: true,
+                detail: "fake act".into(),
+            })
+        }
+    }
+
+    struct FakeOpener {
+        seat: Arc<FakeSeat>,
+    }
+
+    impl WindowOpener for FakeOpener {
+        fn open(&self, _target: &WindowTarget) -> Result<Arc<dyn SeatSession>, String> {
+            Ok(self.seat.clone())
+        }
+    }
+
+    fn ctx(
+        target: ExecutionTarget,
+        router: TargetRouter,
+        grant: Option<TaskGrant>,
+    ) -> ToolContext {
+        ToolContext {
+            session: Arc::new(StubSession),
+            runtime: AgentRuntime::with_audit_sink(Arc::new(NullSink)),
+            task: None,
+            external_task_id: Some("test-task".into()),
+            settings: AiSettings::default(),
+            shots_dir: std::env::temp_dir().join("rebleach-tools-test"),
+            target,
+            router,
+            grant: grant.map(Arc::new),
+            approval: ApprovalMode::Preapproved,
+        }
+    }
+
+    fn window_target() -> ExecutionTarget {
+        ExecutionTarget::Window(WindowTarget {
+            hwnd: 42,
+            pid: None,
+            title: Some("Notepad".into()),
+        })
+    }
+
+    #[tokio::test]
+    async fn rb_target_reports_wiring_and_grant() {
+        let seat = FakeSeat::new("seat-a", SeatKind::ChildSession);
+        let router = TargetRouter::new(Some(seat)).with_window_opener(Arc::new(FakeOpener {
+            seat: FakeSeat::new("window-42", SeatKind::Window),
+        }));
+        let mut grant = TaskGrant::unbounded("test-task", None);
+        grant.allowed_targets = Some(vec![TargetMode::Foreground]);
+        let ctx = ctx(ExecutionTarget::default(), router, Some(grant));
+
+        let value = Tools::call(&ctx, "rb_target", json!({})).await.unwrap();
+        assert_eq!(value["window_wired"], true);
+        assert_eq!(value["seat"]["id"], "seat-a");
+        assert_eq!(value["grant"]["task_id"], "test-task");
+    }
+
+    #[tokio::test]
+    async fn seat_tools_fail_explicitly_without_backend() {
+        let ctx = ctx(ExecutionTarget::default(), TargetRouter::new(None), None);
+        for tool in ["rb_seat_start", "rb_seat_observe", "rb_seat_stop"] {
+            let err = Tools::call(&ctx, tool, json!({})).await.unwrap_err();
+            assert!(err.contains("尚未接线"), "{tool} 应明确报未接线: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn seat_tools_drive_injected_backend() {
+        let seat = FakeSeat::new("seat-a", SeatKind::ChildSession);
+        let router = TargetRouter::new(Some(seat.clone()));
+        let ctx = ctx(ExecutionTarget::default(), router, None);
+
+        let started = Tools::call(&ctx, "rb_seat_start", json!({})).await.unwrap();
+        assert_eq!(started["seat"]["state"], "ready");
+
+        let observed = Tools::call(&ctx, "rb_seat_observe", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(observed["width"], 12);
+        assert_eq!(observed["active_window"], "Notepad");
+
+        let stopped = Tools::call(&ctx, "rb_seat_stop", json!({})).await.unwrap();
+        assert_eq!(stopped["seat"]["state"], "stopped");
+    }
+
+    #[tokio::test]
+    async fn window_target_routes_observe_and_actions() {
+        let window_seat = FakeSeat::new("window-42", SeatKind::Window);
+        let router = TargetRouter::new(None).with_window_opener(Arc::new(FakeOpener {
+            seat: window_seat.clone(),
+        }));
+        let ctx = ctx(window_target(), router, None);
+
+        let shot = Tools::call(&ctx, "rb_screenshot", json!({})).await.unwrap();
+        assert_eq!(shot["width"], 12);
+        assert_eq!(shot["height"], 8);
+        assert_eq!(shot["mime"], "image/jpeg");
+        assert!(shot["path"].as_str().unwrap().ends_with(".jpg"));
+
+        Tools::call(&ctx, "rb_click", json!({ "x": 3, "y": 4 }))
+            .await
+            .unwrap();
+        Tools::call(&ctx, "rb_type", json!({ "text": "hi" }))
+            .await
+            .unwrap();
+        let actions = window_seat.take_actions();
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(
+            actions[0],
+            super::super::target::SeatAction::Click { x: 3, y: 4, .. }
+        ));
+        assert!(matches!(
+            actions[1],
+            super::super::target::SeatAction::Type { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn window_target_rejects_unroutable_tools() {
+        let router = TargetRouter::new(None).with_window_opener(Arc::new(FakeOpener {
+            seat: FakeSeat::new("window-42", SeatKind::Window),
+        }));
+        let ctx = ctx(window_target(), router, None);
+        let err = Tools::call(&ctx, "rb_clipboard_get", json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("不支持工具"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn seat_target_routes_exec() {
+        let seat = FakeSeat::new("seat-a", SeatKind::ChildSession);
+        let router = TargetRouter::new(Some(seat.clone()));
+        let target = ExecutionTarget::Seat(SeatTarget {
+            id: "seat-a".into(),
+        });
+        let ctx = ctx(target, router, None);
+        let value = Tools::call(&ctx, "rb_exec", json!({ "command": "start \"\" notepad" }))
+            .await
+            .unwrap();
+        assert_eq!(value["output"], "fake act");
+        let actions = seat.take_actions();
+        assert!(matches!(
+            actions[0],
+            super::super::target::SeatAction::Exec { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn grant_blocks_tool_outside_allowlist() {
+        let mut grant = TaskGrant::unbounded("test-task", None);
+        grant.allowed_tools = Some(vec!["rb_screenshot".into()]);
+        let ctx = ctx(ExecutionTarget::default(), TargetRouter::default(), Some(grant));
+        let err = Tools::call(&ctx, "rb_click", json!({ "x": 1, "y": 1 }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("任务授权不允许工具"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn grant_blocks_expired_task() {
+        let mut grant = TaskGrant::unbounded("test-task", None);
+        grant.expires_at_ms = Some(1);
+        let ctx = ctx(ExecutionTarget::default(), TargetRouter::default(), Some(grant));
+        let err = Tools::call(&ctx, "rb_target", json!({})).await.unwrap_err();
+        assert!(err.contains("已过期"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn seat_target_requires_matching_id() {
+        let seat = FakeSeat::new("seat-a", SeatKind::ChildSession);
+        let router = TargetRouter::new(Some(seat));
+        let target = ExecutionTarget::Seat(SeatTarget {
+            id: "seat-b".into(),
+        });
+        let ctx = ctx(target, router, None);
+        let err = Tools::call(&ctx, "rb_screenshot", json!({})).await.unwrap_err();
+        assert!(err.contains("不一致"), "{err}");
+    }
 }

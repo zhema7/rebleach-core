@@ -165,6 +165,20 @@ fn main() {
             }
             return;
         }
+        // L2 Seat helper：由主控端在子会话里以 CreateProcessAsUser 启动，
+        // 只负责子会话内的截图与输入，不参与主界面。
+        #[cfg(windows)]
+        if let Some(pos) = args.iter().position(|a| a == "--seat-helper") {
+            let Some(pipe) = args.get(pos + 1) else {
+                eprintln!("--seat-helper 缺少管道名");
+                std::process::exit(2);
+            };
+            if let Err(e) = ai::windows_l2::run_helper(pipe) {
+                eprintln!("Seat helper 退出: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
     }
 
     // 服务模式分发（仅 agent 构建可用）：

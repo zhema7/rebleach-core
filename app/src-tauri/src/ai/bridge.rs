@@ -7,8 +7,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::grant::{GrantStore, InMemoryGrantStore};
-use super::target::{ExecutionTarget, SeatSession};
+use super::grant::GrantStore;
+use super::target::{ExecutionTarget, TargetRouter};
 use super::tools::{AgentSession, Tools};
 use super::{AgentRuntime, AiSettings, ApprovalMode, ToolContext};
 
@@ -21,10 +21,10 @@ pub struct BridgeState {
     pub token: String,
     /// 每个 stdio MCP 进程独立；HTTP 直连测试可使用固定值。
     pub client_id: String,
-    /// 任务级授权；接口先行，默认空 store（保持旧行为）。
-    pub grants: Arc<InMemoryGrantStore>,
-    /// L2 Seat 实现；None 时 Seat 目标明确失败。
-    pub seat: Option<Arc<dyn SeatSession>>,
+    /// 任务级授权；文件落盘，缺省时由宿主注入内存实现。
+    pub grants: Arc<dyn GrantStore>,
+    /// L1 窗口 / L2 Seat 执行面；未接线时对应目标明确失败。
+    pub router: TargetRouter,
     /// 当前执行面；可通过 `app/target/set` 切换，默认前台。
     pub target: Arc<Mutex<ExecutionTarget>>,
 }
@@ -264,7 +264,7 @@ pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Resul
                 settings,
                 shots_dir: state.shots_dir.clone(),
                 target: state.target.lock().clone(),
-                seat: state.seat.clone(),
+                router: state.router.clone(),
                 grant: state.grants.get(&task_id),
                 approval: if approved {
                     ApprovalMode::Preapproved
@@ -356,7 +356,11 @@ pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Resul
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("mcp-{}", state.client_id));
-            Ok(json!({ "grant": state.grants.get(&task_id) }))
+            let grant = state
+                .grants
+                .get(&task_id)
+                .map(|grant| grant.as_ref().clone());
+            Ok(json!({ "grant": grant }))
         }
         "app/grant/clear" => {
             let task_id = params
@@ -375,10 +379,12 @@ pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Resul
         }
         "app/target/get" => Ok(json!({
             "target": state.target.lock().clone(),
-            "seat": state.seat.as_ref().map(|seat| seat.status()),
+            "seat": state.router.seat_status(),
+            "window_wired": state.router.window_wired(),
         })),
         "app/seat/status" => Ok(json!({
-            "seat": state.seat.as_ref().map(|seat| seat.status()),
+            "seat": state.router.seat_status(),
+            "window_wired": state.router.window_wired(),
         })),
         "app/approvals/list" => Ok(json!({ "approvals": state.runtime.pending_approvals() })),
         "app/approvals/decide" => {

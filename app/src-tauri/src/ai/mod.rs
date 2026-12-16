@@ -6,10 +6,15 @@ pub mod bridge;
 pub mod grant;
 pub mod mcp;
 pub mod model;
+pub mod platform;
 pub mod policy;
 pub mod target;
 pub mod tools;
 pub mod vision;
+#[cfg(windows)]
+pub mod windows_l1;
+#[cfg(windows)]
+pub mod windows_l2;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -356,8 +361,8 @@ pub struct ToolContext {
     pub shots_dir: std::path::PathBuf,
     /// 本次动作的目标执行面。默认前台，保持现有工具行为。
     pub target: target::ExecutionTarget,
-    /// L2 Seat 实现；未注入时拒绝 Seat 目标，绝不静默回退前台。
-    pub seat: Option<Arc<dyn target::SeatSession>>,
+    /// L1 窗口 / L2 Seat 的执行面路由；未接线时对应目标明确失败。
+    pub router: target::TargetRouter,
     /// 任务级授权；None 表示走旧行为，仅用于兼容，不是推荐路径。
     pub grant: Option<Arc<grant::TaskGrant>>,
     pub approval: ApprovalMode,
