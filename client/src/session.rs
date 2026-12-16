@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
 use webrtc::api::setting_engine::SettingEngine;
@@ -58,20 +58,36 @@ pub struct SessionConfig {
     pub auth: Option<String>,
 }
 
-/// 默认 STUN 列表：自建（香港，3 端口）+ 小米。
-/// 同 IP 多端口（3478/3479/3480，服务器侧 iptables REDIRECT 到 coturn 3478）：
-/// 对端点相关映射的对称 NAT，向不同目的端口发 STUN 会产生不同 NAT 映射，
-/// 从而拿到多个 srflx 候选——对端向任一映射地址打洞，都可能命中（对称 NAT
-/// 「映射相关、过滤无关」场景下的直连率提升手段）；顺带提供端口级冗余
-/// （某些企业防火墙只拦知名端口）。
-/// 曾加入 stun.qq.com 但实测在某些网络下不可达（5s gather 超时），宁缺毋滥。
-/// trickle 化之后慢/死 STUN 节点不再阻塞 SDP 发出，但候选收集完成时间仍受拖累，
-/// 故列表保持精简。
-pub const DEFAULT_STUN_LIST: &[&str] = &[
-    "stun:stun.l.google.com:19302",
-    "stun:stun1.l.google.com:19302",
-    "stun:stun.miwifi.com:3478",
-];
+/// 默认 STUN 列表：国内可达性优先。
+///
+/// 历史问题：这里曾放 `stun.l.google.com` 两个节点，与上一版注释声称的
+/// "自建（香港，3 端口）+ 小米"不符；而 Google STUN 在国内多数网络不可达，
+/// 每个死节点都会把 gather 拖到超时（最坏 ~5s），正好抵消 trickle 带来的建连收益。
+/// 因此默认只保留国内可达的公共节点，私有部署请用 `RBLEACH_STUN`（逗号分隔）
+/// 或 CLI 的 `--stun` 覆盖。
+///
+/// 对称 NAT 下"同 IP 多端口"仍是最有效的打洞手段：向不同目的端口发 STUN 会得到
+/// 不同 NAT 映射，对端打任一映射都可能命中。自建节点建议直接写多个端口。
+pub const DEFAULT_STUN_LIST: &[&str] = &["stun:stun.miwifi.com:3478"];
+
+/// 解析默认 STUN 列表：`RBLEACH_STUN` 优先（逗号分隔，`stun:` 前缀可省略）。
+pub fn default_stun_list() -> Vec<String> {
+    match std::env::var("RBLEACH_STUN") {
+        Ok(v) if !v.trim().is_empty() => v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.starts_with("stun:") || s.starts_with("stuns:") {
+                    s.to_string()
+                } else {
+                    format!("stun:{s}")
+                }
+            })
+            .collect(),
+        _ => DEFAULT_STUN_LIST.iter().map(|s| s.to_string()).collect(),
+    }
+}
 
 /// 重新枚举显示器并推 Monitors 清单给主控端。
 /// 在虚拟屏增删、分辨率变更后调用，让主控端下拉刷新。
@@ -99,7 +115,7 @@ async fn refresh_monitors(dc: &Arc<webrtc::data_channel::RTCDataChannel>) {
 
 /// 推一次驱动状态给主控端（增删屏成功/失败后都推，让 UI 实时反映）。
 #[cfg(feature = "desktop")]
-fn push_driver_status(dc: &Arc<webrtc::data_channel::RTCDataChannel>) {
+async fn push_driver_status(dc: &Arc<webrtc::data_channel::RTCDataChannel>) {
     let (has_driver, driver_kind, hint) = control::detect_virtual_status();
     let active_count = capture::enumerate()
         .into_iter()
@@ -112,10 +128,8 @@ fn push_driver_status(dc: &Arc<webrtc::data_channel::RTCDataChannel>) {
         hint,
     }
     .to_json();
-    let dc2 = dc.clone();
-    tokio::spawn(async move {
-        let _ = dc2.send_text(msg).await;
-    });
+    // 直接 await：调用方本身在 async 上下文里，无需再 spawn 一个任务
+    let _ = dc.send_text(msg).await;
 }
 
 /// 启动被控端采集 → 编码 → 发送管线（M1）。
@@ -256,18 +270,46 @@ struct TurnCreds {
 
 static TURN_CREDS: parking_lot::Mutex<Option<TurnCreds>> = parking_lot::Mutex::new(None);
 
+/// 上一次成功会话是否走了中继。用于自适应 `relay_acceptance_min_wait`：
+/// - 能直连的用户必须保留长窗口（否则 ICE 立刻接受 relay，白花中转带宽）；
+/// - 只能中继的用户若每次都白等 8s，体验不可接受。
+static LAST_SESSION_RELAY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 接受 relay 候选前的最短等待：默认 8s（抢直连），上次会话是中继则降到 1.5s。
+/// `RBLEACH_RELAY_WAIT_MS` 可显式覆盖（0 表示立即接受 relay）。
+fn relay_acceptance_wait() -> Duration {
+    if let Ok(v) = std::env::var("RBLEACH_RELAY_WAIT_MS") {
+        if let Ok(ms) = v.trim().parse::<u64>() {
+            return Duration::from_millis(ms.min(30_000));
+        }
+    }
+    relay_wait_for(LAST_SESSION_RELAY.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// 等待策略的纯函数部分（便于单测，避免测试间争用全局状态）
+fn relay_wait_for(last_session_relay: bool) -> Duration {
+    if last_session_relay {
+        Duration::from_millis(1_500)
+    } else {
+        Duration::from_secs(8)
+    }
+}
+
 /// 构造 webrtc API：注入 SettingEngine 调优建连策略，目标是「先尽力直连，不行才走中继」。
 ///
-/// - `set_relay_acceptance_min_wait(8s)`：让 ICE 在 8 秒内优先尝试 host/srflx/prflx，
-///   8 秒内直连打通就根本不用 TURN。这是降低中转带宽的关键一步——默认值下 ICE
-///   几乎立刻接受 relay 候选，大量本来能直连的会话也走了中继。
+/// - `set_relay_acceptance_min_wait`：让 ICE 优先尝试 host/srflx/prflx，直连打通就根本
+///   不用 TURN。默认值下 ICE 几乎立刻接受 relay 候选，大量本来能直连的会话也走了中继。
+///   等待时长按"上一次会话是否走中继"自适应，见 `relay_acceptance_wait`。
 /// - `set_prflx_acceptance_min_wait(1s)`：对称 NAT 下 prflx 是最后的直连救命稻草，
 ///   越早接受越能赶在 relay 之前抢到直连。
 /// - IPv6：默认 `supported_network_types()` 已包含 Udp4+Udp6，无需额外配置。
 ///   两端都有 v6 时会完全绕过 NAT 和中转，是移动 4G/5G 下的最优路径。
 pub(crate) fn build_api() -> API {
     let mut se = SettingEngine::default();
-    se.set_relay_acceptance_min_wait(Some(Duration::from_secs(8)));
+    let relay_wait = relay_acceptance_wait();
+    tracing::debug!("🧊 relay 候选等待 {:?}", relay_wait);
+    se.set_relay_acceptance_min_wait(Some(relay_wait));
     se.set_prflx_acceptance_min_wait(Some(Duration::from_secs(1)));
     // 排除虚拟网卡：Tailscale/ZeroTier/Wintun/VPN 这类接口"连得通"，但走的是加密隧道或
     // DERP 中转（实测 Tailscale relay 只有 ~300kbps），而 ICE 会因 host 候选优先级最高
@@ -372,10 +414,13 @@ fn classify_pair(text: &str) -> Option<(String, String)> {
     let (lt, lip, lport) = parse_candidate(l.trim_start_matches("(local) "))?;
     let (rt, rip, rport) = parse_candidate(r.trim_start_matches("(remote) "))?;
     let kind = if lt == "relay" || rt == "relay" {
+        LAST_SESSION_RELAY.store(true, std::sync::atomic::Ordering::Relaxed);
         "relay"
     } else if lt == "host" && rt == "host" && is_private_ip(&lip) && is_private_ip(&rip) {
+        LAST_SESSION_RELAY.store(false, std::sync::atomic::Ordering::Relaxed);
         "lan"
     } else {
+        LAST_SESSION_RELAY.store(false, std::sync::atomic::Ordering::Relaxed);
         "direct"
     };
     Some((
@@ -398,12 +443,7 @@ fn parse_candidate(s: &str) -> Option<(String, String, u32)> {
 
 pub(crate) fn build_rtc_config(ice_servers: &[String]) -> RTCConfiguration {
     let mut servers = if ice_servers.is_empty() {
-        parse_ice_servers(
-            &DEFAULT_STUN_LIST
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>(),
-        )
+        parse_ice_servers(&default_stun_list())
     } else {
         parse_ice_servers(ice_servers)
     };
@@ -656,8 +696,10 @@ async fn log_ice_summary(pc: &Arc<RTCPeerConnection>) {
     let local = candidate_kind(&report, &pair.local_candidate_id);
     let remote = candidate_kind(&report, &pair.remote_candidate_id);
     let path = if local == "relay" || remote == "relay" {
+        LAST_SESSION_RELAY.store(true, std::sync::atomic::Ordering::Relaxed);
         "RELAY(中继)"
     } else {
+        LAST_SESSION_RELAY.store(false, std::sync::atomic::Ordering::Relaxed);
         "DIRECT(直连)"
     };
     info!(
@@ -715,7 +757,11 @@ fn now_ms() -> u64 {
 }
 
 /// M1 能力列表（Hello 协商用）
-const CAPS: &[&str] = &["media-dc", "input-dc", "rtt-probe", "feedback", "term"];
+///
+/// `file-dc`：本端支持把 File* 控制消息放到独立的 `file` 通道上。
+/// 只有对端在 Hello 里也声明了该能力，发送侧才会启用独立通道；
+/// 否则退回 input/ctrl（对 0.4.x 及更早的对端保持原有行为）。
+const CAPS: &[&str] = &["media-dc", "input-dc", "rtt-probe", "feedback", "term", "file-dc"];
 
 /// 终端通道：有序 + 可靠（终端不能乱序、不能丢字符）
 fn term_dc_init() -> Option<RTCDataChannelInit> {
@@ -811,6 +857,12 @@ fn audio_dc_init() -> Option<RTCDataChannelInit> {
 struct ActiveDcs {
     ctrl: Option<Arc<RTCDataChannel>>,
     input: Option<Arc<RTCDataChannel>>,
+    /// 文件传输专用通道：新主控端会创建 label = "file" 的 DC；
+    /// 仅在**对端 Hello 声明 `file-dc` 能力**后才启用（否则旧被控端虽然会自动
+    /// ACK 打开该通道，但根本不读，文件会发进黑洞）。未协商时回退 input/ctrl。
+    file: Option<Arc<RTCDataChannel>>,
+    /// 对端声明了 `file-dc` 能力
+    peer_file: bool,
     proto2: bool,
 }
 
@@ -825,23 +877,63 @@ impl ActiveDcs {
     }
 }
 
+/// 是否是需要大块传输的文件类消息（走独立 file 通道）
+fn is_file_msg(m: &ControlMsg) -> bool {
+    matches!(
+        m,
+        ControlMsg::FileOffer { .. }
+            | ControlMsg::FileChunk { .. }
+            | ControlMsg::FileDone
+            | ControlMsg::FileCancel
+    )
+}
+
 /// 把一条输入消息发到当前会话；返回是否发送成功
 async fn send_input_msg(slot: &ActiveDcSlot, m: ControlMsg) -> bool {
-    let Some(dc) = slot.lock().input_target() else {
-        return false;
-    };
     let json = m.to_json();
     if json.is_empty() {
         return true;
     }
-    if dc.send_text(json).await.is_err() {
-        // 通道已关闭：清槽位等下次会话重建（保留 proto2 由新会话重新协商）
-        let mut g = slot.lock();
-        g.ctrl = None;
-        g.input = None;
+    let is_file = is_file_msg(&m);
+    let (dc, used_file) = {
+        let g = slot.lock();
+        if is_file {
+            // 只有对端声明了 file-dc 才走独立通道，否则保持旧行为（input/ctrl）
+            match g.file.clone() {
+                Some(f) if g.peer_file => (Some(f), true),
+                _ => (g.input_target(), false),
+            }
+        } else {
+            (g.input_target(), false)
+        }
+    };
+    let Some(dc) = dc else {
         return false;
+    };
+    // 文件消息保留一份副本，用于 file 通道失效时回退（旧被控端无 file 通道）
+    let retry = if used_file { Some(json.clone()) } else { None };
+    if dc.send_text(json).await.is_ok() {
+        return true;
     }
-    true
+    // 通道已关闭：清槽位等下次会话重建（保留 proto2 由新会话重新协商）
+    {
+        let mut g = slot.lock();
+        if used_file {
+            g.file = None;
+        } else {
+            g.ctrl = None;
+            g.input = None;
+        }
+    }
+    if let Some(json) = retry {
+        // 注意：锁必须在 await 之前释放（future 要被 tokio::spawn，必须 Send）
+        let fallback = { slot.lock().input_target() };
+        if let Some(fallback) = fallback {
+            // 回退后仍失败就丢弃这一块：调用方（文件传输）会按断流处理
+            return fallback.send_text(json).await.is_ok();
+        }
+    }
+    false
 }
 
 /// 是否是高频连续事件（PointerMove）：只保留最后一个，60Hz flush
@@ -852,6 +944,21 @@ fn is_continuous_input(m: &ControlMsg) -> bool {
 // ============================================================
 // 主控端：信令 + 建连 + 收帧转发
 // ============================================================
+/// 主控端重连退避（秒）：2→4→8→16→30→60 封顶
+fn reconnect_delay(attempt: u32) -> Duration {
+    const STEPS: [u64; 6] = [2, 4, 8, 16, 30, 60];
+    let i = (attempt as usize).min(STEPS.len() - 1);
+    Duration::from_secs(STEPS[i])
+}
+
+/// 自动重连的最大尝试次数（之后发 `Ended`，让 UI 回到主页面）
+const MAX_RECONNECT_ATTEMPTS: u32 = 6;
+
+/// 主控端会话主管线：负责"常驻输入转发 + 断线自动重连"，
+/// 单次建连/收帧流程在 `controller_session_once` 里。
+///
+/// 为什么要拆两层：`input_rx` 只能被消费一次，输入转发任务必须在重连之间存活，
+/// 否则重连后键鼠失效（历史 bug 见旧注释）。
 async fn controller_session(
     cfg: SessionConfig,
     input_rx: mpsc::UnboundedReceiver<ControlMsg>,
@@ -860,11 +967,108 @@ async fn controller_session(
     tofu_path: std::path::PathBuf,
 ) -> Result<()> {
     let _ = TERM_RT.set(tokio::runtime::Handle::current());
+
+    // 活跃 DC 槽位 + 常驻输入转发任务：跨重连复用
+    let active_dc: ActiveDcSlot = Default::default();
+    {
+        let slot = active_dc.clone();
+        let mut rx = input_rx;
+        tokio::spawn(async move {
+            // M1 输入合并：连续事件（PointerMove）只保留最后一个，16ms 定时 flush；
+            // 瞬时事件（Down/Up/Key/Wheel）立即发送，避免点击被合并掉。
+            let mut pending: Option<ControlMsg> = None;
+            let mut tick = tokio::time::interval(Duration::from_millis(16));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    m = rx.recv() => {
+                        let Some(m) = m else { break };
+                        if is_continuous_input(&m) {
+                            pending = Some(m);
+                            continue;
+                        }
+                        if let Some(p) = pending.take() {
+                            let _ = send_input_msg(&slot, p).await;
+                        }
+                        let _ = send_input_msg(&slot, m).await;
+                    }
+                    _ = tick.tick() => {
+                        if let Some(p) = pending.take() {
+                            let _ = send_input_msg(&slot, p).await;
+                        }
+                    }
+                }
+            }
+            info!("输入转发任务退出");
+        });
+    }
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut attempt: u32 = 0;
+    loop {
+        let started = std::time::Instant::now();
+        let outcome = controller_session_once(
+            &cfg,
+            active_dc.clone(),
+            sink.clone(),
+            &identity,
+            &tofu_path,
+            &stop,
+        )
+        .await;
+        // 本次尝试的通道一律作废，避免输入继续往旧 DC 发
+        *active_dc.lock() = ActiveDcs::default();
+
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            status(&sink, "已按指令断开连接");
+            sink(SessionEvent::Ended("已按指令断开".into()));
+            return Ok(());
+        }
+        // 稳定超过 60s 视为"上一次是正常的"，重置退避
+        if started.elapsed() >= Duration::from_secs(60) {
+            attempt = 0;
+        }
+        if attempt >= MAX_RECONNECT_ATTEMPTS {
+            let reason = match &outcome {
+                Ok(()) => "信令断开".to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            error!("🔚 重连 {attempt} 次仍未恢复，结束会话：{reason}");
+            sink(SessionEvent::Ended(reason));
+            return Ok(());
+        }
+        let delay = reconnect_delay(attempt);
+        attempt = attempt.saturating_add(1);
+        match &outcome {
+            Ok(()) => status(
+                &sink,
+                format!("连接已断开，{:.0}s 后重连（第 {attempt} 次）…", delay.as_secs_f64()),
+            ),
+            Err(e) => {
+                warn!("会话中断: {e:#}");
+                status(
+                    &sink,
+                    format!("连接中断（{e}），{:.0}s 后重连（第 {attempt} 次）…", delay.as_secs_f64()),
+                );
+            }
+        }
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// 单次主控端会话：信令 → 建连 → 收帧转发。返回即代表本次连接结束。
+async fn controller_session_once(
+    cfg: &SessionConfig,
+    active_dc: ActiveDcSlot,
+    sink: EventSink,
+    identity: &Identity,
+    tofu_path: &std::path::PathBuf,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<()> {
     status(&sink, format!("连接 {} ...", cfg.server));
-    let (ws, _resp) =
-        connect_async_tls_with_config(&cfg.server, None, false, Some(crate::tls::connector()))
-            .await
-            .with_context(|| format!("连接 {} 失败", cfg.server))?;
+    let (ws, _resp) = crate::tls::connect_signaling(&cfg.server)
+        .await
+        .with_context(|| format!("连接 {} 失败", cfg.server))?;
     info!("✅ WebSocket 已连接");
     status(&sink, "信令已连接");
 
@@ -911,42 +1115,6 @@ async fn controller_session(
     let (closed_tx, mut closed_rx) =
         mpsc::unbounded_channel::<(String, RTCPeerConnectionState)>();
 
-    // 活跃 DC 槽位 + 常驻输入转发任务：
-    // input_rx 在这里被一次性 move 进任务，重连后新会话经槽位继续接收输入
-    let active_dc: ActiveDcSlot = Default::default();
-    {
-        let slot = active_dc.clone();
-        let mut rx = input_rx;
-        tokio::spawn(async move {
-            // M1 输入合并：连续事件（PointerMove）只保留最后一个，16ms 定时 flush；
-            // 瞬时事件（Down/Up/Key/Wheel）立即发送，避免点击被合并掉。
-            let mut pending: Option<ControlMsg> = None;
-            let mut tick = tokio::time::interval(Duration::from_millis(16));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    m = rx.recv() => {
-                        let Some(m) = m else { break };
-                        if is_continuous_input(&m) {
-                            pending = Some(m);
-                            continue;
-                        }
-                        if let Some(p) = pending.take() {
-                            let _ = send_input_msg(&slot, p).await;
-                        }
-                        let _ = send_input_msg(&slot, m).await;
-                    }
-                    _ = tick.tick() => {
-                        if let Some(p) = pending.take() {
-                            let _ = send_input_msg(&slot, p).await;
-                        }
-                    }
-                }
-            }
-            info!("输入转发任务退出");
-        });
-    }
-
     loop {
         tokio::select! {
             _ = ka.tick() => {
@@ -956,8 +1124,7 @@ async fn controller_session(
                 if let Some(s) = session.take() {
                     warn!("🔌 连接断开 ({state})，清理会话");
                     s.teardown();
-                    status(&sink, "连接已断开");
-                    sink(SessionEvent::Ended("连接已断开".into()));
+                    status(&sink, "连接已断开，准备重连…");
                 }
                 *active_dc.lock() = ActiveDcs::default();
                 remote_set = false;
@@ -966,8 +1133,7 @@ async fn controller_session(
             msg_res = ws_stream.next() => {
                 let Some(Ok(msg)) = msg_res else {
                     info!("服务器断开连接");
-                    status(&sink, "信令断开");
-                    sink(SessionEvent::Ended("信令断开".into()));
+                    status(&sink, "信令断开，准备重连…");
                     break;
                 };
                 let text = match msg {
@@ -1000,7 +1166,14 @@ async fn controller_session(
                         // 新一轮会话：清掉上一轮的 trickle 残留
                         remote_set = false;
                         pending_ice.clear();
-                        match setup_controller(&out_tx, sink.clone(), from.clone(), active_dc.clone(), closed_tx.clone(), cfg.ice_servers.as_slice(), &identity).await {
+                        // 服务器可能重复下发 Incoming（重试/双发）。旧会话必须先 teardown：
+                        // 否则 PeerConnection 与其 5 个后台任务不会被回收（任务句柄被丢弃后仍在跑）
+                        if let Some(old) = session.take() {
+                            warn!("收到 {from} 的重复 Incoming，先清理旧会话再重建");
+                            old.teardown();
+                            *active_dc.lock() = ActiveDcs::default();
+                        }
+                        match setup_controller(&out_tx, sink.clone(), from.clone(), active_dc.clone(), closed_tx.clone(), cfg.ice_servers.as_slice(), identity).await {
                             Ok(s) => {
                                 session = Some(s);
                                 status(&sink, format!("已连接 {from}，等待画面..."));
@@ -1068,7 +1241,8 @@ async fn controller_session(
                         *active_dc.lock() = ActiveDcs::default();
                         remote_set = false;
                         pending_ice.clear();
-                        sink(SessionEvent::Ended(reason));
+                        // 交给外层重连循环：信号仍在，重新走一遍 Connect
+                        break;
                     }
                     WsMsg::SessionEnd { peer, reason } => {
                         info!("🔚 会话结束 peer={peer} reason={reason}");
@@ -1079,11 +1253,15 @@ async fn controller_session(
                         *active_dc.lock() = ActiveDcs::default();
                         remote_set = false;
                         pending_ice.clear();
-                        sink(SessionEvent::Ended(reason));
+                        break;
                     }
                     WsMsg::Emergency { action, delay_secs } => {
                         let tx = out_tx.clone();
                         info!("🚨 紧急控制: action={action} delay={delay_secs}s");
+                        // emergency disconnect 表示"主动结束"，不参与自动重连
+                        if action == "disconnect" {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         #[cfg(feature = "desktop")]
                         run_emergency(&action, delay_secs);
                         #[cfg(not(feature = "desktop"))]
@@ -1149,6 +1327,12 @@ async fn setup_controller(
     // 音频 DC：被控端推送 16kHz mono i16 PCM，主控端本地播放
     let dc_audio = pc.create_data_channel("audio", audio_dc_init()).await?;
     info!("🎙️ DataChannel 'audio' 已创建");
+
+    // 文件通道：ordered + reliable，但**独立于 input/ctrl**。
+    // 文件分块是 48KB 原始字节经 base64 成 ~64KB 的 JSON 文本，若走 input 通道会把
+    // 键鼠事件挤出队头（传大文件时鼠标明显卡顿）；走 ctrl 则会阻塞 Ping/MediaFeedback。
+    let dc_file = pc.create_data_channel("file", None).await?;
+    info!("📁 DataChannel 'file' 已创建（文件传输独立通道）");
 
     // 终端通道：ordered + reliable，sid 复用多个终端标签页；绝不与 media 共用
     *TERM_DC.lock() = None;
@@ -1222,25 +1406,41 @@ async fn setup_controller(
     }
     #[cfg(feature = "desktop")]
     {
-        let playback = match audio::AudioPlayback::start() {
-            Ok(p) => Some(p),
-            Err(e) => {
-                warn!("音频播放初始化失败，继续无音频会话: {e:#}");
-                None
-            }
-        };
-        if let Some(pb) = &playback {
-            let sink_audio = pb.sink().clone();
-            let sink2 = sink_audio.clone();
-            dc_audio.on_message(Box::new(move |msg: DataChannelMessage| {
-                let s = sink2.clone();
-                Box::pin(async move {
-                    if !msg.is_string {
-                        audio::feed_playback(&s, &msg.data);
+        // 音频播放初始化（cpal 设备枚举 + WASAPI 建流）原先在这里同步执行，正好卡在
+        // SDP 发出之前，会给每次建连加 20–200ms。改为 audio 通道 on_open 时再做。
+        //
+        // 顺带修一个生命周期 bug：旧实现把 playback 留在局部变量里，setup_controller
+        // 返回时即 drop → AudioPlayback 的 Drop 会 pause 播放流，主控端实际听不到声音。
+        // 现在句柄放进共享槽位，随 DC 回调存活。
+        let playback_slot: Arc<parking_lot::Mutex<Option<audio::AudioPlayback>>> =
+            Default::default();
+        let slot_open = playback_slot.clone();
+        dc_audio.on_open(Box::new(move || {
+            let slot = slot_open.clone();
+            Box::pin(async move {
+                match tokio::task::spawn_blocking(audio::AudioPlayback::start).await {
+                    Ok(Ok(pb)) => {
+                        info!("🔊 音频播放已就绪");
+                        *slot.lock() = Some(pb);
                     }
-                })
-            }));
-        }
+                    Ok(Err(e)) => warn!("音频播放初始化失败，继续无音频会话: {e:#}"),
+                    Err(e) => warn!("音频播放初始化任务失败: {e}"),
+                }
+            })
+        }));
+        let slot_msg = playback_slot.clone();
+        dc_audio.on_message(Box::new(move |msg: DataChannelMessage| {
+            let slot = slot_msg.clone();
+            Box::pin(async move {
+                if msg.is_string {
+                    return;
+                }
+                let sink = slot.lock().as_ref().map(|p| p.sink().clone());
+                if let Some(sink) = sink {
+                    audio::feed_playback(&sink, &msg.data);
+                }
+            })
+        }));
     }
     #[cfg(not(feature = "desktop"))]
     {
@@ -1279,8 +1479,13 @@ async fn setup_controller(
                 match m {
                     ControlMsg::Hello { proto, caps } => {
                         info!("🤝 对端能力协商: proto={proto} caps={caps:?}");
-                        if proto >= 2 {
-                            slot2.lock().proto2 = true;
+                        let peer_file = caps.iter().any(|c| c == "file-dc");
+                        {
+                            let mut g = slot2.lock();
+                            if proto >= 2 {
+                                g.proto2 = true;
+                            }
+                            g.peer_file = peer_file;
                         }
                         // 旧端不含 term：主控端不显示终端入口
                         if caps.iter().any(|c| c == "term") {
@@ -1450,6 +1655,7 @@ async fn setup_controller(
                 let mut g = slot.lock();
                 g.ctrl = Some(dc_o.clone());
                 g.proto2 = false; // 新会话重新协商
+                g.peer_file = false;
             }
             let hello = ControlMsg::Hello {
                 proto: 2,
@@ -1481,6 +1687,26 @@ async fn setup_controller(
         Box::pin(async {})
     }));
 
+    // file 通道：只有新主控端会创建（label = "file"）。
+    // 目的是把 48KB 原始块 base64 成的 ~64KB JSON 分块从 input 通道挪走：
+    // 这些大消息在 ordered+retrans 通道上会把键鼠事件挤出队头（表现为"传文件时鼠标卡"）。
+    // 旧被控端不认识该 label，会忽略整条 DC，文件仍走 input/ctrl（行为与旧版一致）。
+    let slot_file_open = active_dc.clone();
+    let dc_file_open = dc_file.clone();
+    dc_file.on_open(Box::new(move || {
+        let dc = dc_file_open.clone();
+        let slot = slot_file_open.clone();
+        Box::pin(async move {
+            slot.lock().file = Some(dc);
+            info!("📁 file 通道已打开（文件传输与控制面解耦）");
+        })
+    }));
+    let slot_file_close = active_dc.clone();
+    dc_file.on_close(Box::new(move || {
+        slot_file_close.lock().file = None;
+        Box::pin(async {})
+    }));
+
     // offer + trickle：SDP 立即发出（不含候选），候选由 start_trickle 逐个转发。
     // 回调必须先于 set_local_description 注册——gathering 从那一刻开始，
     // host 候选可能同步触发，注册晚了会丢。
@@ -1504,12 +1730,6 @@ async fn setup_controller(
     );
 
     let session = Session::new(pc, tasks);
-    // desktop 端 playback 存进 Session 字段；Android 端该字段不存在，音频由 Kotlin 处理
-    #[cfg(feature = "desktop")]
-    {
-        // playback 变量是 desktop cfg 块内的局部变量，这里拿不到了——
-        // 改成 Session 内部自己在 cfg 块里处理，不向外暴露
-    }
     Ok(session)
 }
 
@@ -1627,10 +1847,9 @@ async fn controlled_session(
     tofu_path: std::path::PathBuf,
 ) -> Result<()> {
     status(&sink, format!("连接 {} ...", cfg.server));
-    let (ws, _resp) =
-        connect_async_tls_with_config(&cfg.server, None, false, Some(crate::tls::connector()))
-            .await
-            .with_context(|| format!("连接 {} 失败", cfg.server))?;
+    let (ws, _resp) = crate::tls::connect_signaling(&cfg.server)
+        .await
+        .with_context(|| format!("连接 {} 失败", cfg.server))?;
     info!("✅ WebSocket 已连接");
     status(&sink, "信令已连接，等待主控端接入");
 
@@ -2049,10 +2268,10 @@ async fn setup_controlled(
                                         Ok(_) => {
                                             tokio::time::sleep(Duration::from_millis(900)).await;
                                             refresh_monitors(&dc_cmd).await;
-                                            push_driver_status(&dc_cmd);
+                                            push_driver_status(&dc_cmd).await;
                                             if let Some(h) = cap_slot3.lock().as_ref() { h.restart(); }
                                         }
-                                        Err(e) => { warn!("🖥️ 新增虚拟屏失败: {e:#}"); push_driver_status(&dc_cmd); }
+                                        Err(e) => { warn!("🖥️ 新增虚拟屏失败: {e:#}"); push_driver_status(&dc_cmd).await; }
                                     }
                                 }
                                 ControlMsg::RemoveVirtualDisplay { index } => {
@@ -2061,13 +2280,13 @@ async fn setup_controlled(
                                         Ok(_) => {
                                             tokio::time::sleep(Duration::from_millis(900)).await;
                                             refresh_monitors(&dc_cmd).await;
-                                            push_driver_status(&dc_cmd);
+                                            push_driver_status(&dc_cmd).await;
                                             if let Some(h) = cap_slot3.lock().as_ref() { h.restart(); }
                                         }
-                                        Err(e) => { warn!("🖥️ 删除虚拟屏失败: {e:#}"); push_driver_status(&dc_cmd); }
+                                        Err(e) => { warn!("🖥️ 删除虚拟屏失败: {e:#}"); push_driver_status(&dc_cmd).await; }
                                     }
                                 }
-                                ControlMsg::QueryDriverStatus => { push_driver_status(&dc_cmd); }
+                                ControlMsg::QueryDriverStatus => { push_driver_status(&dc_cmd).await; }
                                 other => control::handle_msg(other),
                             }
                         })
@@ -2151,6 +2370,27 @@ async fn setup_controlled(
                             };
                             if let Some(m) = ControlMsg::from_json(s) {
                                 control::handle_msg(m);
+                            }
+                        })
+                    }));
+                }
+            } else if label == "file" {
+                // 文件通道：只承载 File* 控制消息（新主控端才有）。
+                // 旧主控端不发该 label，文件仍从 input/ctrl 进来，由上面的分支处理。
+                #[cfg(feature = "desktop")]
+                {
+                    dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                        Box::pin(async move {
+                            if !msg.is_string {
+                                return;
+                            }
+                            let Ok(s) = std::str::from_utf8(&msg.data) else {
+                                return;
+                            };
+                            if let Some(m) = ControlMsg::from_json(s) {
+                                if is_file_msg(&m) {
+                                    control::handle_msg(m);
+                                }
                             }
                         })
                     }));
@@ -2354,5 +2594,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(relay.0, "relay");
+    }
+
+    #[test]
+    fn default_stun_list_excludes_dead_nodes() {
+        // 回归：默认列表曾混入 stun.l.google.com / stun1.l.google.com，
+        // 国内不可达，会把 gather 拖到超时（与注释宣称的"自建 + 小米"不符）。
+        assert!(
+            !DEFAULT_STUN_LIST.iter().any(|s| s.contains("google")),
+            "默认 STUN 不应包含国内不可达的 Google 节点"
+        );
+        assert!(!DEFAULT_STUN_LIST.is_empty(), "默认列表不应为空");
+        for s in DEFAULT_STUN_LIST {
+            assert!(s.starts_with("stun:"), "默认项应带 stun: 前缀: {s}");
+        }
+        // 环境变量覆盖时，前缀会被自动补全
+        let list = default_stun_list();
+        assert!(list.iter().all(|s| s.starts_with("stun:")));
+    }
+
+    #[test]
+    fn reconnect_backoff_is_bounded() {
+        assert_eq!(reconnect_delay(0), Duration::from_secs(2));
+        assert_eq!(reconnect_delay(1), Duration::from_secs(4));
+        assert_eq!(reconnect_delay(5), Duration::from_secs(60));
+        // 越界不得 panic，且封顶 60s
+        assert_eq!(reconnect_delay(99), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn relay_wait_is_adaptive() {
+        // 纯函数部分：首会话 8s（抢直连），上一次走中继则 1.5s。
+        // 不触碰全局 LAST_SESSION_RELAY，避免与并行测试互相干扰。
+        assert_eq!(relay_wait_for(false), Duration::from_secs(8));
+        assert_eq!(relay_wait_for(true), Duration::from_millis(1_500));
+        // 环境变量未设置时，整体入口落在同一套策略上
+        if std::env::var("RBLEACH_RELAY_WAIT_MS").is_err() {
+            let w = relay_acceptance_wait();
+            assert!(
+                w == Duration::from_secs(8) || w == Duration::from_millis(1_500),
+                "未设置环境变量时应为 8s 或 1.5s，实际 {w:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_messages_route_to_file_channel() {
+        assert!(is_file_msg(&ControlMsg::FileDone));
+        assert!(is_file_msg(&ControlMsg::FileCancel));
+        assert!(is_file_msg(&ControlMsg::FileOffer {
+            name: "a.txt".into(),
+            size: 1,
+            chunks: 1,
+        }));
+        // 键鼠/剪贴板/终端不得被误判（否则会绕开 input 通道的合并与优先级）
+        assert!(!is_file_msg(&ControlMsg::MouseMove { x: 1, y: 2 }));
+        assert!(!is_file_msg(&ControlMsg::Clipboard { text: "x".into() }));
+    }
+
+    #[test]
+    fn file_dc_requires_peer_capability() {
+        // 关键回归：旧被控端会自动 ACK 打开 "file" 通道但根本不读，
+        // 若默认就走 file 通道，文件会静默丢进黑洞。必须由 Hello 能力协商开启。
+        assert!(CAPS.contains(&"file-dc"));
+        let d = ActiveDcs::default();
+        assert!(!d.peer_file, "新会话未协商前不得启用 file 通道");
+        assert!(d.file.is_none());
+        assert!(d.input_target().is_none(), "无通道时发送应失败而不是 panic");
     }
 }

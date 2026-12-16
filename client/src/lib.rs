@@ -14,6 +14,9 @@ pub mod desktop;
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 pub mod window_placement;
 pub mod frame_assembler;
+/// DataChannel 单写者队列（term / tunnel 有序发送，仅 Windows 被控端使用）
+#[cfg(all(feature = "desktop", target_os = "windows"))]
+mod dc_writer;
 pub mod identity;
 pub mod media;
 pub mod protocol;

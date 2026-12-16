@@ -112,14 +112,9 @@ pub async fn connect(
     let tofu_path = identity::default_tofu_file(&key_path);
 
     info!("🔗 无界面链路：连接 {} -> {peer}", cfg.server, peer = cfg.peer);
-    let (ws, _resp) = tokio_tungstenite::connect_async_tls_with_config(
-        &cfg.server,
-        None,
-        false,
-        Some(crate::tls::connector()),
-    )
-    .await
-    .with_context(|| format!("连接 {} 失败", cfg.server))?;
+    let (ws, _resp) = crate::tls::connect_signaling(&cfg.server)
+        .await
+        .with_context(|| format!("连接 {} 失败", cfg.server))?;
     let (mut ws_sink, mut ws_stream) = ws.split();
 
     // 信令发送任务：内部通道 → WebSocket（读写解耦，避免生命周期纠缠）

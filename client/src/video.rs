@@ -1015,7 +1015,9 @@ async fn send_frame(
     }
     let bps = stats.bitrate.load(Ordering::Relaxed);
     let ts = proc_ms() as u32;
-    for msg in crate::media::fragment_frame(seq_v, ts, key, 0, 0, payload) {
+    // 关键帧追加 1–2 个 XOR 修复包（阈值见 media::fec_repairs_for）。
+    // 旧主控端会把修复包当非法分片直接忽略，因此无需协商。
+    for msg in crate::media::fragment_frame_with_fec(seq_v, ts, key, 0, 0, payload) {
         pace(tokens, last_refill, bps, msg.len()).await;
         dc.send(&Bytes::from(msg)).await.context("媒体分片发送失败")?;
     }

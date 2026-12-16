@@ -396,29 +396,25 @@ mod host {
 
     /// 一台被控端上的终端复用器：按 sid 管理多个 shell。
     pub struct TermHost {
-        dc: Arc<RTCDataChannel>,
-        rt: Option<tokio::runtime::Handle>,
+        /// 单写者队列：保证输出顺序，避免每条消息 spawn 一个任务（旧实现的乱序与任务风暴）
+        writer: Option<crate::dc_writer::DcWriter>,
         procs: Mutex<HashMap<u16, TermProc>>,
     }
 
     impl TermHost {
         pub fn new(dc: Arc<RTCDataChannel>) -> Arc<Self> {
+            // 512 × 4KB ≈ 2MB 上限；队列满时丢帧并告警（终端输出可容忍花屏，不可容忍乱序）
             Arc::new(Self {
-                dc,
-                rt: tokio::runtime::Handle::try_current().ok(),
+                writer: crate::dc_writer::DcWriter::spawn(dc, 512),
                 procs: Mutex::new(HashMap::new()),
             })
         }
 
         fn send(&self, m: TermMsg) {
-            let Some(rt) = self.rt.clone() else {
+            let Some(w) = self.writer.as_ref() else {
                 return;
             };
-            let dc = self.dc.clone();
-            let bytes = bytes::Bytes::from(m.encode());
-            rt.spawn(async move {
-                let _ = dc.send(&bytes).await;
-            });
+            let _ = w.send(bytes::Bytes::from(m.encode()));
         }
 
         pub fn handle(self: &Arc<Self>, m: TermMsg) {

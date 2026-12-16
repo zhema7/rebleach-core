@@ -126,27 +126,34 @@ mod host {
 
     /// 被控端隧道复用器：按 cid 管理多条到目标服务的 TCP 连接。
     pub struct TunnelHost {
-        dc: Arc<RTCDataChannel>,
+        /// 单写者队列：TCP 是字节流，DATA 帧必须严格保序（旧实现每条消息 spawn 任务会乱序）
+        writer: Option<crate::dc_writer::DcWriter>,
         conns: Mutex<HashMap<u16, ConnHandle>>,
-        rt: Option<tokio::runtime::Handle>,
     }
 
     impl TunnelHost {
         pub fn new(dc: Arc<RTCDataChannel>) -> Arc<Self> {
+            // 256 × 8KB ≈ 2MB 上限；DATA 走 send_await 真背压，不会丢字节
             Arc::new(Self {
-                dc,
+                writer: crate::dc_writer::DcWriter::spawn(dc, 256),
                 conns: Mutex::new(HashMap::new()),
-                rt: tokio::runtime::Handle::try_current().ok(),
             })
         }
 
+        /// 控制类帧（OPEN/CLOSE/ERR）：投递失败可接受，调用方不重试
         fn send(&self, m: TunnelMsg) {
-            let Some(rt) = self.rt.clone() else { return };
-            let dc = self.dc.clone();
-            let bytes = bytes::Bytes::from(m.encode());
-            rt.spawn(async move {
-                let _ = dc.send(&bytes).await;
-            });
+            let Some(w) = self.writer.as_ref() else {
+                return;
+            };
+            let _ = w.send(bytes::Bytes::from(m.encode()));
+        }
+
+        /// 数据帧：队列满时等待，绝不丢字节
+        async fn send_data(&self, m: TunnelMsg) -> bool {
+            let Some(w) = self.writer.as_ref() else {
+                return false;
+            };
+            w.send_await(bytes::Bytes::from(m.encode())).await
         }
 
         /// 处理一条来自主控端的隧道帧
@@ -226,7 +233,12 @@ mod host {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             for chunk in split_bytes(&buf[..n]) {
-                                this.send(TunnelMsg::Data { cid, data: chunk });
+                                // 保序 + 背压：队列满时在这里等待，而不是丢字节或乱序
+                                if !this.send_data(TunnelMsg::Data { cid, data: chunk }).await {
+                                    info!("🔌 隧道 cid={cid} 写队列关闭，停止读侧");
+                                    this.close_local(cid);
+                                    return;
+                                }
                             }
                         }
                     }

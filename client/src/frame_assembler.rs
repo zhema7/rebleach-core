@@ -48,9 +48,11 @@ impl FrameAssembler {
     pub fn feed(&mut self, data: &[u8]) {
         // —— 格式检测：纯净 Annex-B？——
         if data.len() >= 3 {
-            let is_anx = (data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0x01) // 4-byte start code
-                      || (data[0] == 0 && data[1] == 0 && data[2] == 0x01)               // 3-byte start code
-                      || (data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0x00 && data[3] == 0x01); // 兼容变体
+            // 注意：4 字节起始码必须先判长度再索引 data[3]。
+            // 旧实现只判了 `len >= 3` 就访问 data[3]，对端发一条 3 字节全零消息
+            // （例如 `[00 00 00]`）即可让本进程 panic。
+            let is_anx = (data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0x01) // 4-byte start code
+                      || (data[0] == 0 && data[1] == 0 && data[2] == 0x01); // 3-byte start code
             if is_anx {
                 let len = data.len();
                 (self.out)(data.to_vec());
@@ -205,6 +207,30 @@ mod tests {
         let g = out.lock();
         assert_eq!(g.len(), 1);
         assert_eq!(g[0], payload);
+    }
+
+    #[test]
+    fn short_zero_messages_do_not_panic() {
+        // 对端（或中间人）可触发：3 字节全零曾按 4 字节起始码索引 data[3] → 越界 panic。
+        // 这里覆盖所有长度 < 4 的边界输入，要求既不 panic 也不误判成 Annex-B。
+        let (out, mut asm) = make_out();
+        for pkt in [vec![0u8, 0, 0], vec![0u8, 0], vec![0u8]] {
+            asm.feed(&pkt);
+        }
+        assert!(out.lock().is_empty(), "短包不应产出帧");
+        // 4 字节全零会被当成旧版 8B 帧头的前半段（凑满 8 字节后 expected=0 → 空帧），
+        // 这里只要求不 panic。
+        let (_out2, mut asm2) = make_out();
+        asm2.feed(&[0, 0, 0, 0]);
+        asm2.feed(&[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn three_byte_start_code_still_detected() {
+        // 修复越界判据后，3 字节起始码（00 00 01）仍必须被识别为 Annex-B
+        let (out, mut asm) = make_out();
+        asm.feed(&[0x00, 0x00, 0x01]);
+        assert_eq!(out.lock().len(), 1, "00 00 01 应作为 Annex-B 直通");
     }
 
     #[test]
