@@ -148,6 +148,26 @@ rebleach-server \
 - 备份：WAL 模式下请用 `sqlite3 ./rebleach.db ".backup './backup.db'"`，不要只拷贝主库文件。
 - 撤销授权只接受 `DELETE /api/v1/grants/{id}`，`GET` 返回 405（防 CSRF）。
 
+### 4.3 AI 审计接收端
+
+`POST /api/v1/ai/audit`，Bearer token 鉴权（`--ai-audit-token` 或 `REBLEACH_AI_AUDIT_TOKEN`，留空则端点返回 503）。
+
+```bash
+curl -sS -X POST https://signal.example.com/api/v1/ai/audit \
+  -H "Authorization: Bearer $REBLEACH_AI_AUDIT_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"stream_id":"agent-200000002","events":[
+        {"seq":1,"ts":1760000000,"prev_hash":"","hash":"<hex64>","kind":"tool_call","payload":{}},
+        {"seq":2,"ts":1760000001,"prev_hash":"<hex64 同上一条 hash>","hash":"<hex64>","kind":"tool_result","payload":{}}]}'
+# => {"accepted":2,"duplicates":0}
+```
+
+- `seq` 批内严格递增；`prev_hash` 必须接上一条 `hash`（首条可为空或全零）。
+- 重复上报（同 `stream_id+seq` 且 `hash` 相同）幂等忽略并计入 `duplicates`；同 seq 不同 hash 返回 409。
+- 链断裂/乱序返回 422 且整批回滚；单批条数上限 `--ai-audit-max-batch`（默认 500），请求体上限 `--ai-audit-max-body`（默认 2 MiB），超出均返回 413。
+- 数据落 `ai_audit` 表，计数器见 `/api/v1/status` 的 `ai_audit_*`。
+- token 不写日志、不回显；端点只校验链完整性，不校验事件签名，建议仅在反代内网暴露。
+
 ### 4.2 管理网页
 
 访问 `http://<host>:8088/admin`，浏览器会弹出 Basic Auth，输入 `--admin-user` / `--admin-pass`。

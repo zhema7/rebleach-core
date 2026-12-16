@@ -156,6 +156,31 @@ containing an internal address.
 - With WAL enabled, back up via `sqlite3 ./rebleach.db ".backup './backup.db'"` instead of copying the main file.
 - Grant revocation only accepts `DELETE /api/v1/grants/{id}`; `GET` returns 405 (CSRF hardening).
 
+### 4.3 AI audit ingest
+
+`POST /api/v1/ai/audit`, Bearer-token authenticated (`--ai-audit-token` or `REBLEACH_AI_AUDIT_TOKEN`; empty disables the
+endpoint and returns 503).
+
+```bash
+curl -sS -X POST https://signal.example.com/api/v1/ai/audit \
+  -H "Authorization: Bearer $REBLEACH_AI_AUDIT_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"stream_id":"agent-200000002","events":[
+        {"seq":1,"ts":1760000000,"prev_hash":"","hash":"<hex64>","kind":"tool_call","payload":{}},
+        {"seq":2,"ts":1760000001,"prev_hash":"<hex64 of previous hash>","hash":"<hex64>","kind":"tool_result","payload":{}}]}'
+# => {"accepted":2,"duplicates":0}
+```
+
+- `seq` must strictly increase within a batch; `prev_hash` must match the previous `hash` (the first event may use an
+  empty string or all zeros).
+- Replays (same `stream_id+seq`, same `hash`) are ignored and counted as `duplicates`; same seq with a different hash
+  returns 409.
+- Broken chains or out-of-order seq return 422 and roll back the whole batch. Batch size is capped by
+  `--ai-audit-max-batch` (default 500) and body size by `--ai-audit-max-body` (default 2 MiB); both return 413.
+- Rows are stored in `ai_audit`; counters appear as `ai_audit_*` in `/api/v1/status`.
+- The token is never logged or echoed. The endpoint only verifies chain integrity, not event signatures — expose it on an
+  internal network behind the reverse proxy.
+
 ### 4.2 Admin pages
 
 Open `http://<host>:8088/admin`. The browser prompts for Basic Auth using `--admin-user` / `--admin-pass`.

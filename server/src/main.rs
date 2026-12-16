@@ -85,6 +85,24 @@ struct Cli {
     /// 允许使用默认管理员口令（admin/admin）启动，仅限本地开发
     #[arg(long)]
     allow_insecure_defaults: bool,
+
+    /// AI 审计接收端 Bearer token。留空则端点关闭（请求返回 503）。
+    /// 建议用环境变量 REBLEACH_AI_AUDIT_TOKEN 注入，避免留在进程命令行里
+    #[arg(
+        long,
+        default_value = "",
+        env = "REBLEACH_AI_AUDIT_TOKEN",
+        hide_env_values = true
+    )]
+    ai_audit_token: String,
+
+    /// AI 审计单批最大事件数，超出返回 413
+    #[arg(long, default_value_t = 500)]
+    ai_audit_max_batch: usize,
+
+    /// AI 审计请求体字节上限，超出返回 413
+    #[arg(long, default_value_t = 2 * 1024 * 1024)]
+    ai_audit_max_body: usize,
 }
 
 // ============================================================
@@ -283,6 +301,9 @@ struct Counters {
     audit_throttled: AtomicU64,
     session_end_blocked: AtomicU64,
     db_errors: AtomicU64,
+    ai_audit_accepted: AtomicU64,
+    ai_audit_duplicates: AtomicU64,
+    ai_audit_rejected: AtomicU64,
 }
 
 /// 待落库的在线状态：心跳只改内存，后台任务批量提交（一次事务一次 fsync）
@@ -343,6 +364,33 @@ struct AppState {
     /// 对外地址（可空，空则按请求头推导）
     public_url: Arc<String>,
     rt: Arc<Runtime>,
+    /// AI 审计接收端配置（token 为空表示端点关闭）
+    ai: Arc<AiAuditConfig>,
+}
+
+/// AI 审计接收端配置。token 不进 Debug 输出，避免被 `{:?}` 意外写进日志。
+#[derive(Clone)]
+struct AiAuditConfig {
+    token: String,
+    max_batch: usize,
+    max_body: usize,
+}
+
+impl AiAuditConfig {
+    fn enabled(&self) -> bool {
+        !self.token.is_empty()
+    }
+}
+
+impl std::fmt::Debug for AiAuditConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiAuditConfig")
+            .field("enabled", &self.enabled())
+            .field("token", &if self.enabled() { "<redacted>" } else { "" })
+            .field("max_batch", &self.max_batch)
+            .field("max_body", &self.max_body)
+            .finish()
+    }
 }
 
 /// 在阻塞线程池中执行数据库操作。
@@ -479,7 +527,21 @@ fn db_init(conn: &Connection) -> Result<()> {
             created_at INTEGER NOT NULL,
             revoked INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_ssh_keys_ctrl ON ssh_keys(controller_id);",
+        CREATE INDEX IF NOT EXISTS idx_ssh_keys_ctrl ON ssh_keys(controller_id);
+
+        -- AI 审计接收端：按 (stream_id, seq) 唯一，承接连绵的 hash 链
+        CREATE TABLE IF NOT EXISTS ai_audit(
+            stream_id   TEXT NOT NULL,
+            seq         INTEGER NOT NULL,
+            ts          INTEGER NOT NULL,
+            prev_hash   TEXT NOT NULL,
+            hash        TEXT NOT NULL,
+            kind        TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            received_at INTEGER NOT NULL,
+            PRIMARY KEY(stream_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_audit_hash ON ai_audit(stream_id, hash);",
     )?;
     // 旧库升级：SQLite 的 ADD COLUMN 不支持 IF NOT EXISTS，按 PRAGMA 结果补齐
     let existing: std::collections::HashSet<String> = {
@@ -1540,9 +1602,285 @@ async fn api_status(State(state): State<AppState>) -> Response {
                 "audit_throttled": n(&c.audit_throttled),
                 "session_end_blocked": n(&c.session_end_blocked),
                 "db_errors": n(&c.db_errors),
+                "ai_audit_accepted": n(&c.ai_audit_accepted),
+                "ai_audit_duplicates": n(&c.ai_audit_duplicates),
+                "ai_audit_rejected": n(&c.ai_audit_rejected),
             },
         }
     }))
+}
+
+// ============================================================
+// AI 审计接收端
+// ============================================================
+const AI_MAX_STREAM_ID: usize = 128;
+const AI_MAX_HASH_LEN: usize = 128;
+const AI_MAX_KIND: usize = 64;
+
+#[derive(Debug, Deserialize)]
+struct AiAuditEvent {
+    seq: u64,
+    ts: i64,
+    #[serde(default)]
+    prev_hash: String,
+    hash: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct AiAuditBatch {
+    stream_id: String,
+    events: Vec<AiAuditEvent>,
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get("authorization")?.to_str().ok()?;
+    let (scheme, token) = raw.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        Some(token.trim())
+    } else {
+        None
+    }
+}
+
+/// 定长比较，避免逐字节短路泄露 token 前缀
+fn const_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn is_hex_field(s: &str) -> bool {
+    !s.is_empty() && s.len() <= AI_MAX_HASH_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 链首 hash 允许空串或全零（长度不限，只看是否全为 '0'）
+fn is_zero_or_empty(s: &str) -> bool {
+    s.is_empty() || s.bytes().all(|b| b == b'0')
+}
+
+/// POST /api/v1/ai/audit
+///
+/// 接收 AI 侧按 hash 链组织的事件批次：校验 seq 严格递增、prev_hash 与上一条 hash 相连，
+/// 重复 seq 幂等跳过。整批在单事务内落库，任何一条不合法则整批回滚（不做部分接受）。
+async fn ai_audit_ingest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AiAuditBatch>,
+) -> Response {
+    if !state.ai.enabled() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ai audit endpoint disabled",
+        )
+            .into_response();
+    }
+    // token 只做比较，绝不写日志
+    let ok = bearer_token(&headers)
+        .map(|t| const_eq(t, &state.ai.token))
+        .unwrap_or(false);
+    if !ok {
+        state
+            .rt
+            .counters
+            .ai_audit_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return unauthorized("invalid bearer token");
+    }
+
+    let sid = req.stream_id.trim().to_string();
+    if sid.is_empty()
+        || sid.len() > AI_MAX_STREAM_ID
+        || !sid.bytes().all(|b| b.is_ascii_graphic())
+    {
+        state
+            .rt
+            .counters
+            .ai_audit_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return bad("stream_id 非法（1..=128 可见 ASCII）");
+    }
+    if req.events.is_empty() {
+        return bad("events 不能为空");
+    }
+    if req.events.len() > state.ai.max_batch {
+        state
+            .rt
+            .counters
+            .ai_audit_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("单批事件数 {} 超过上限 {}", req.events.len(), state.ai.max_batch),
+        )
+            .into_response();
+    }
+    // 批内校验：字段合法 + seq 严格递增（重复 seq 属于非法批次，重放整批由 DB 层幂等处理）
+    let mut prev_seq: Option<u64> = None;
+    for ev in &req.events {
+        if ev.seq > i64::MAX as u64 {
+            return bad(format!("seq {} 超出范围", ev.seq));
+        }
+        if !is_hex_field(&ev.hash) {
+            return bad(format!("seq {} 的 hash 不是合法 hex", ev.seq));
+        }
+        if !ev.prev_hash.is_empty() && !is_hex_field(&ev.prev_hash) {
+            return bad(format!("seq {} 的 prev_hash 不是合法 hex", ev.seq));
+        }
+        if ev.kind.is_empty() || ev.kind.len() > AI_MAX_KIND {
+            return bad(format!("seq {} 的 kind 非法（1..=64）", ev.seq));
+        }
+        if let Some(p) = prev_seq {
+            if ev.seq <= p {
+                state
+                    .rt
+                    .counters
+                    .ai_audit_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("seq {} 必须严格大于前一条 {p}", ev.seq),
+                )
+                    .into_response();
+            }
+        }
+        prev_seq = Some(ev.seq);
+    }
+
+    let events = req.events;
+    let sid_log = sid.clone();
+    let result: std::result::Result<(u64, u64), (StatusCode, String)> =
+        db_op(&state, move |conn| {
+            let mkerr = |e: rusqlite::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+            let tx = conn.transaction().map_err(mkerr)?;
+            let (accepted, duplicates) = {
+                // 该 stream 当前链尾
+                let head: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT seq, hash FROM ai_audit WHERE stream_id=?1 ORDER BY seq DESC LIMIT 1",
+                        rusqlite::params![&sid],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .ok();
+                let mut last_seq: i64 = head.as_ref().map(|(s, _)| *s).unwrap_or(-1);
+                let mut expected_prev: Option<String> = head.map(|(_, h)| h);
+                let mut accepted = 0u64;
+                let mut duplicates = 0u64;
+                let received_at = now_epoch() as i64;
+                {
+                    let mut exists = tx
+                        .prepare("SELECT hash FROM ai_audit WHERE stream_id=?1 AND seq=?2")
+                        .map_err(mkerr)?;
+                    let mut insert = tx
+                        .prepare(
+                            "INSERT INTO ai_audit(stream_id, seq, ts, prev_hash, hash, kind,
+                                payload_json, received_at)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                        )
+                        .map_err(mkerr)?;
+                    for ev in &events {
+                        let seq = ev.seq as i64;
+                        let existing: Option<String> = exists
+                            .query_row(rusqlite::params![&sid, seq], |r| r.get(0))
+                            .ok();
+                        if let Some(stored) = existing {
+                            // 幂等：同 seq 必须同 hash，否则视为链被篡改
+                            if !stored.eq_ignore_ascii_case(&ev.hash) {
+                                return Err((
+                                    StatusCode::CONFLICT,
+                                    format!("seq {seq} 已存在且 hash 不同"),
+                                ));
+                            }
+                            duplicates += 1;
+                            continue;
+                        }
+                        if seq <= last_seq {
+                            return Err((
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                format!("seq {seq} 不大于已存的最后一条 {last_seq}"),
+                            ));
+                        }
+                        match &expected_prev {
+                            Some(prev) => {
+                                if !prev.eq_ignore_ascii_case(&ev.prev_hash) {
+                                    return Err((
+                                        StatusCode::UNPROCESSABLE_ENTITY,
+                                        format!("seq {seq} 的 prev_hash 与上一条 hash 不连续"),
+                                    ));
+                                }
+                            }
+                            None => {
+                                if !is_zero_or_empty(&ev.prev_hash) {
+                                    return Err((
+                                        StatusCode::UNPROCESSABLE_ENTITY,
+                                        "stream 首条事件的 prev_hash 必须为空或全零".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                        let payload =
+                            serde_json::to_string(&ev.payload).unwrap_or_else(|_| "null".into());
+                        insert
+                            .execute(rusqlite::params![
+                                &sid,
+                                seq,
+                                ev.ts,
+                                &ev.prev_hash,
+                                &ev.hash,
+                                &ev.kind,
+                                payload,
+                                received_at
+                            ])
+                            .map_err(mkerr)?;
+                        accepted += 1;
+                        last_seq = seq;
+                        expected_prev = Some(ev.hash.clone());
+                    }
+                }
+                (accepted, duplicates)
+            };
+            tx.commit().map_err(mkerr)?;
+            Ok((accepted, duplicates))
+        })
+        .await;
+
+    match result {
+        Ok((accepted, duplicates)) => {
+            state
+                .rt
+                .counters
+                .ai_audit_accepted
+                .fetch_add(accepted, Ordering::Relaxed);
+            state
+                .rt
+                .counters
+                .ai_audit_duplicates
+                .fetch_add(duplicates, Ordering::Relaxed);
+            info!("AI 审计批次入库 stream={sid_log} accepted={accepted} duplicates={duplicates}");
+            ok_json(serde_json::json!({
+                "accepted": accepted,
+                "duplicates": duplicates,
+            }))
+        }
+        Err((code, msg)) => {
+            state
+                .rt
+                .counters
+                .ai_audit_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            warn!("AI 审计批次拒绝 stream={sid_log} code={code}: {msg}");
+            (code, msg).into_response()
+        }
+    }
 }
 
 // ---------- 设备列表（含在线状态） ----------
@@ -2465,6 +2803,11 @@ async fn main() -> Result<()> {
         turn: Arc::new((cli.turn_url, cli.turn_secret, cli.turn_ttl)),
         public_url: Arc::new(cli.public_url),
         rt: Arc::new(Runtime::new(limits)),
+        ai: Arc::new(AiAuditConfig {
+            token: cli.ai_audit_token,
+            max_batch: cli.ai_audit_max_batch.max(1),
+            max_body: cli.ai_audit_max_body.max(64 * 1024),
+        }),
     };
 
     // 上次进程异常退出时 busy 会残留为 1，管理端会一直显示「连接中」。
@@ -2493,6 +2836,14 @@ async fn main() -> Result<()> {
         state.rt.limits.register_per_min,
         state.rt.limits.presence_flush_ms
     );
+    if state.ai.enabled() {
+        info!(
+            "AI 审计接收端已启用：POST /api/v1/ai/audit（Bearer 鉴权，单批≤{} 条，请求体≤{}B）",
+            state.ai.max_batch, state.ai.max_body
+        );
+    } else {
+        info!("AI 审计接收端未启用（未配置 --ai-audit-token / REBLEACH_AI_AUDIT_TOKEN，端点返回 503）");
+    }
 
     // 在线状态批量落库任务：把每设备一次 fsync 变成每批一次事务
     {
@@ -2665,6 +3016,12 @@ fn build_app(state: AppState) -> Router {
         // 自动更新：公开访问（包完整性由 minisign 签名校验，无需 Basic Auth）
         .route("/api/v1/updater/latest.json", get(api_updater_manifest))
         .route("/api/v1/updater/download/{name}", get(api_package_download))
+        // AI 审计接收端：Bearer token 鉴权（不是管理端 Basic Auth），
+        // 因此不能放进带 admin_middleware 的 api 子路由；请求体上限单独设置
+        .route(
+            "/api/v1/ai/audit",
+            post(ai_audit_ingest).layer(axum::extract::DefaultBodyLimit::max(state.ai.max_body)),
+        )
         .nest("/api/v1", api)
         .nest("/admin", admin)
         .with_state(state)
@@ -2706,6 +3063,11 @@ mod tests {
             turn: Arc::new((String::new(), String::new(), 0)),
             public_url: Arc::new(String::new()),
             rt: Arc::new(Runtime::new(test_limits())),
+            ai: Arc::new(AiAuditConfig {
+                token: "ai-test-token".to_string(),
+                max_batch: 8,
+                max_body: 64 * 1024,
+            }),
         }
     }
 
@@ -3378,6 +3740,314 @@ mod tests {
         assert_eq!(v["data"]["db_ok"], true);
         assert_eq!(v["data"]["online_clients"], 0);
         assert!(v["data"]["counters"]["ws_accepted"].is_number());
+    }
+
+    // ---------- AI 审计接收端 ----------
+    const AI_TOKEN: &str = "ai-test-token";
+
+    async fn post_json_bearer(
+        state: AppState,
+        path: &str,
+        body: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, Vec<u8>) {
+        let app = build_app(state);
+        let mut req = Request::builder()
+            .uri(path)
+            .method("POST")
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let resp = app
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, bytes)
+    }
+
+    fn ai_event(seq: u64, prev: &str, hash: &str) -> serde_json::Value {
+        serde_json::json!({
+            "seq": seq,
+            "ts": 1_760_000_000i64 + seq as i64,
+            "prev_hash": prev,
+            "hash": hash,
+            "kind": "tool_call",
+            "payload": {"tool": "screenshot", "ok": true},
+        })
+    }
+
+    fn ai_count(state: &AppState) -> i64 {
+        let conn = state.db.lock();
+        conn.query_row("SELECT COUNT(*) FROM ai_audit", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ai_audit_requires_bearer_token() {
+        let state = test_state();
+        let h1 = "11".repeat(32);
+        let body = serde_json::json!({
+            "stream_id": "stream-1",
+            "events": [ai_event(1, "", &h1)],
+        })
+        .to_string();
+
+        let (s, resp) = post_json_bearer(state.clone(), "/api/v1/ai/audit", &body, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(!String::from_utf8_lossy(&resp).contains(AI_TOKEN));
+
+        let (s, _) =
+            post_json_bearer(state.clone(), "/api/v1/ai/audit", &body, Some("wrong")).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        // 管理端 Basic Auth 不能替代 Bearer，也说明该路由未被 admin_middleware 包住
+        let (s, _) = post_json(state.clone(), "/api/v1/ai/audit", &body, true).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        // 未配置 token → 503
+        let disabled = AppState {
+            ai: Arc::new(AiAuditConfig {
+                token: String::new(),
+                max_batch: 8,
+                max_body: 64 * 1024,
+            }),
+            ..state
+        };
+        let (s, _) = post_json_bearer(disabled, "/api/v1/ai/audit", &body, Some(AI_TOKEN)).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn ai_audit_accepts_chain_and_is_idempotent() {
+        let state = test_state();
+        let h1 = "11".repeat(32);
+        let h2 = "22".repeat(32);
+        let batch = serde_json::json!({
+            "stream_id": "stream-1",
+            "events": [ai_event(1, "", &h1), ai_event(2, &h1, &h2)],
+        })
+        .to_string();
+
+        let (s, body) = post_json_bearer(
+            state.clone(),
+            "/api/v1/ai/audit",
+            &batch,
+            Some(AI_TOKEN),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["accepted"], 2);
+        assert_eq!(v["duplicates"], 0);
+        assert_eq!(ai_count(&state), 2);
+
+        // 重放整批：全部按重复忽略
+        let (s, body) = post_json_bearer(
+            state.clone(),
+            "/api/v1/ai/audit",
+            &batch,
+            Some(AI_TOKEN),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["accepted"], 0);
+        assert_eq!(v["duplicates"], 2);
+        assert_eq!(ai_count(&state), 2);
+
+        // 链信息落库正确
+        let row: (String, String, String) = {
+            let conn = state.db.lock();
+            conn.query_row(
+                "SELECT prev_hash, hash, kind FROM ai_audit WHERE stream_id='stream-1' AND seq=2",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(row.0, h1);
+        assert_eq!(row.1, h2);
+        assert_eq!(row.2, "tool_call");
+    }
+
+    #[tokio::test]
+    async fn ai_audit_rejects_broken_chain() {
+        let state = test_state();
+        let h1 = "aa".repeat(32);
+        let h2 = "bb".repeat(32);
+        let h3 = "cc".repeat(32);
+        let first = serde_json::json!({
+            "stream_id": "s", "events": [ai_event(1, "", &h1)],
+        })
+        .to_string();
+        let (s, _) = post_json_bearer(state.clone(), "/api/v1/ai/audit", &first, Some(AI_TOKEN)).await;
+        assert_eq!(s, StatusCode::OK);
+
+        // prev_hash 与上一条 hash 不连续
+        let broken = serde_json::json!({
+            "stream_id": "s", "events": [ai_event(2, &h2, &h3)],
+        })
+        .to_string();
+        let (s, _) =
+            post_json_bearer(state.clone(), "/api/v1/ai/audit", &broken, Some(AI_TOKEN)).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(ai_count(&state), 1, "整批回滚，不应部分写入");
+
+        // 链首 prev_hash 非空且非全零
+        let bad_first = serde_json::json!({
+            "stream_id": "other", "events": [ai_event(1, &h1, &h2)],
+        })
+        .to_string();
+        let (s, _) = post_json_bearer(
+            state.clone(),
+            "/api/v1/ai/audit",
+            &bad_first,
+            Some(AI_TOKEN),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 全零 prev_hash 作为链首是允许的
+        let zero = "0".repeat(64);
+        let zero_first = serde_json::json!({
+            "stream_id": "other", "events": [ai_event(1, &zero, &h2)],
+        })
+        .to_string();
+        let (s, _) = post_json_bearer(state, "/api/v1/ai/audit", &zero_first, Some(AI_TOKEN)).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ai_audit_rejects_bad_seq_and_conflicts() {
+        let state = test_state();
+        let h1 = "01".repeat(32);
+        let h2 = "02".repeat(32);
+        let h3 = "03".repeat(32);
+        let h4 = "04".repeat(32);
+
+        // 批内重复 seq
+        let dup_in_batch = serde_json::json!({
+            "stream_id": "s", "events": [ai_event(2, "", &h1), ai_event(2, &h1, &h2)],
+        })
+        .to_string();
+        let (s, _) = post_json_bearer(
+            state.clone(),
+            "/api/v1/ai/audit",
+            &dup_in_batch,
+            Some(AI_TOKEN),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(ai_count(&state), 0);
+
+        // 批内倒序
+        let reversed = serde_json::json!({
+            "stream_id": "s", "events": [ai_event(5, "", &h1), ai_event(3, &h1, &h2)],
+        })
+        .to_string();
+        let (s, _) =
+            post_json_bearer(state.clone(), "/api/v1/ai/audit", &reversed, Some(AI_TOKEN)).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 先写入 seq=5，再提交更小的 seq=3 → 拒绝
+        let first = serde_json::json!({
+            "stream_id": "s", "events": [ai_event(5, "", &h1)],
+        })
+        .to_string();
+        let (s, _) = post_json_bearer(state.clone(), "/api/v1/ai/audit", &first, Some(AI_TOKEN)).await;
+        assert_eq!(s, StatusCode::OK);
+        let older = serde_json::json!({
+            "stream_id": "s", "events": [ai_event(3, &h1, &h2)],
+        })
+        .to_string();
+        let (s, _) =
+            post_json_bearer(state.clone(), "/api/v1/ai/audit", &older, Some(AI_TOKEN)).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 同 seq 不同 hash → 409（视为链被篡改）
+        let tampered = serde_json::json!({
+            "stream_id": "s", "events": [ai_event(5, "", &h4)],
+        })
+        .to_string();
+        let (s, _) =
+            post_json_bearer(state.clone(), "/api/v1/ai/audit", &tampered, Some(AI_TOKEN)).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert_eq!(ai_count(&state), 1);
+
+        // 非法 hex
+        let bad_hex = serde_json::json!({
+            "stream_id": "s", "events": [ai_event(6, &h1, "not-hex")],
+        })
+        .to_string();
+        let (s, _) = post_json_bearer(state, "/api/v1/ai/audit", &bad_hex, Some(AI_TOKEN)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let _ = h3;
+    }
+
+    #[tokio::test]
+    async fn ai_audit_enforces_batch_and_body_limits() {
+        let state = test_state();
+        let mut events = Vec::new();
+        for i in 0..9u64 {
+            events.push(ai_event(i + 1, "", &format!("{:064x}", i)));
+        }
+        let too_many = serde_json::json!({"stream_id": "s", "events": events}).to_string();
+        let (s, _) = post_json_bearer(
+            state.clone(),
+            "/api/v1/ai/audit",
+            &too_many,
+            Some(AI_TOKEN),
+        )
+        .await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "max_batch=8");
+
+        // 请求体超过 64KB（测试态上限）→ 413
+        let huge = serde_json::json!({
+            "stream_id": "s",
+            "events": [{
+                "seq": 1, "ts": 1, "prev_hash": "", "hash": "ab".repeat(32),
+                "kind": "tool_call", "payload": {"blob": "x".repeat(80 * 1024)},
+            }],
+        })
+        .to_string();
+        let (s, _) = post_json_bearer(state, "/api/v1/ai/audit", &huge, Some(AI_TOKEN)).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// 计数器应随入库/重复/拒绝累加，并出现在 /api/v1/status
+    #[tokio::test]
+    async fn ai_audit_counters_visible_in_status() {
+        let state = test_state();
+        let h1 = "0a".repeat(32);
+        let batch = serde_json::json!({
+            "stream_id": "s", "events": [ai_event(1, "", &h1)],
+        })
+        .to_string();
+        post_json_bearer(state.clone(), "/api/v1/ai/audit", &batch, Some(AI_TOKEN)).await;
+        post_json_bearer(state.clone(), "/api/v1/ai/audit", &batch, Some(AI_TOKEN)).await;
+        post_json_bearer(state.clone(), "/api/v1/ai/audit", &batch, Some("bad")).await;
+
+        let (s, body) = get(state, "/api/v1/status", true).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["data"]["counters"]["ai_audit_accepted"], 1);
+        assert_eq!(v["data"]["counters"]["ai_audit_duplicates"], 1);
+        assert_eq!(v["data"]["counters"]["ai_audit_rejected"], 1);
     }
 
     // ---------- WebSocket 集成测试（真实 listener + tokio-tungstenite） ----------

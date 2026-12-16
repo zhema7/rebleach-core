@@ -225,6 +225,43 @@ Use `--allow-insecure-defaults` only for local debugging. Passwords shorter than
 
 Admin mutations only accept their proper method: revoking a grant is `DELETE /api/v1/grants/{id}`; `GET` on the same path returns **405** (prevents Basic-Auth CSRF from a plain link/image).
 
+#### AI audit ingest (`POST /api/v1/ai/audit`)
+
+Lets an AI agent/sidecar ship hash-chained operation audit events with at-least-once retry and idempotent dedup.
+
+```bash
+# Prefer environment variables so the token stays out of ps / unit files / logs
+export REBLEACH_AI_AUDIT_TOKEN='<long-random-token>'   # empty = endpoint disabled
+# optional: --ai-audit-max-batch 500  --ai-audit-max-body 2097152
+
+curl -sS -X POST https://signal.example.com/api/v1/ai/audit \
+  -H "Authorization: Bearer $REBLEACH_AI_AUDIT_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"stream_id":"agent-200000002","events":[
+        {"seq":1,"ts":1760000000,"prev_hash":"","hash":"<hex64>","kind":"tool_call","payload":{"tool":"screenshot"}},
+        {"seq":2,"ts":1760000001,"prev_hash":"<hex64 = seq1.hash>","hash":"<hex64>","kind":"tool_result","payload":{}}]}'
+# => {"accepted":2,"duplicates":0}
+```
+
+Semantics and limits:
+
+| Item | Rule |
+|---|---|
+| Auth | `Authorization: Bearer <token>` only; admin Basic Auth does **not** work; **503** when no token is configured, **401** on mismatch (token is never logged or echoed) |
+| `seq` | Must strictly increase inside a batch, and be greater than the stream's last stored seq (replays excepted) |
+| `prev_hash` | Must equal the previous event's `hash`; the first event of a stream may use an empty string or all zeros (`"0"*n`) |
+| Duplicates | Same `stream_id + seq` with the same `hash` → ignored and counted in `duplicates` (safe to replay a whole batch) |
+| Conflict | Same `stream_id + seq` with a different `hash` → **409** (treated as chain tampering) |
+| Broken chain / bad order | **422**, and the **whole batch is rolled back** (no partial accept) |
+| Field checks | `hash`/`prev_hash` must be hex (≤128 chars), `stream_id` 1..=128 printable ASCII, `kind` 1..=64 |
+| Batch size | More than `--ai-audit-max-batch` (default 500) events → **413** |
+| Body size | Larger than `--ai-audit-max-body` (default 2 MiB) → **413** |
+| Storage | Table `ai_audit(stream_id, seq, ts, prev_hash, hash, kind, payload_json, received_at)`, primary key `(stream_id, seq)` |
+| Observability | `/api/v1/status` exposes `ai_audit_accepted` / `ai_audit_duplicates` / `ai_audit_rejected` |
+
+The endpoint only enforces chain integrity and idempotency; it does not verify event signatures. If authenticity matters,
+sign the payload on the AI side or restrict the route to internal networks at the reverse proxy.
+
 #### Shutdown and backup
 
 - `SIGTERM`/`Ctrl-C` triggers a graceful stop: stop accepting connections → flush pending presence → reset `busy` → `PRAGMA wal_checkpoint(TRUNCATE)`. Logs print `收到停机信号` and `服务已停止`.

@@ -215,6 +215,42 @@ Error: 拒绝启动：管理员口令仍为默认值 admin/admin。请通过 --a
 
 管理端写操作只接受对应方法：撤销授权是 `DELETE /api/v1/grants/{id}`，`GET` 同一路径返回 **405**（避免浏览器自动带 Basic Auth 造成的 CSRF）。
 
+#### AI 审计接收端（`POST /api/v1/ai/audit`）
+
+供 AI 智能体/边车把「按 hash 链组织」的操作审计事件可靠地上报（at-least-once 重试 + 幂等去重）。
+
+```bash
+# 配置（建议用环境变量，避免 token 出现在 ps / unit 文件 / 日志里）
+export REBLEACH_AI_AUDIT_TOKEN='<随机长 token>'   # 留空 = 端点关闭
+# 可选：--ai-audit-max-batch 500  --ai-audit-max-body 2097152
+
+curl -sS -X POST https://signal.example.com/api/v1/ai/audit \
+  -H "Authorization: Bearer $REBLEACH_AI_AUDIT_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"stream_id":"agent-200000002","events":[
+        {"seq":1,"ts":1760000000,"prev_hash":"","hash":"<hex64>","kind":"tool_call","payload":{"tool":"screenshot"}},
+        {"seq":2,"ts":1760000001,"prev_hash":"<hex64 同 seq1.hash>","hash":"<hex64>","kind":"tool_result","payload":{}}]}'
+# => {"accepted":2,"duplicates":0}
+```
+
+语义与限制：
+
+| 项 | 规则 |
+|---|---|
+| 鉴权 | 仅 `Authorization: Bearer <token>`；管理端 Basic Auth **不能**替代；未配置 token 时返回 **503**，token 不匹配返回 **401**（token 不写日志、不在响应里回显） |
+| `seq` | 批内必须**严格递增**；与库中已有记录比较时也必须大于该 stream 的最后一条（重复 seq 除外） |
+| `prev_hash` | 必须等于该 stream 上一条的 `hash`；stream 首条允许空串或全零（`"0"*n`） |
+| 重复上报 | 同 `stream_id + seq` 且 `hash` 相同 → 幂等忽略，计入 `duplicates`（整批重放安全） |
+| 冲突 | 同 `stream_id + seq` 但 `hash` 不同 → **409**，视为链被篡改 |
+| 链断裂 / seq 乱序 | **422**，且**整批回滚**（不做部分接受） |
+| 字段校验 | `hash`/`prev_hash` 需为 hex（≤128 字符），`stream_id` 1..=128 可见 ASCII，`kind` 1..=64 |
+| 批次大小 | 单批事件数 > `--ai-audit-max-batch`（默认 500）→ **413** |
+| 请求体大小 | 超过 `--ai-audit-max-body`（默认 2 MiB）→ **413** |
+| 存储 | 表 `ai_audit(stream_id, seq, ts, prev_hash, hash, kind, payload_json, received_at)`，主键 `(stream_id, seq)` |
+| 观测 | `/api/v1/status` 暴露 `ai_audit_accepted` / `ai_audit_duplicates` / `ai_audit_rejected` |
+
+注意：该端点只做「链完整性 + 幂等」校验，不校验事件签名；需要防伪时应由 AI 侧对 `payload` 附带签名，或在反代层限制来源（建议仅内网/回环可达）。
+
 #### 停机与备份
 
 - 服务端处理 `SIGTERM`/`Ctrl-C`：停止接收新连接 → 落盘待写在线状态 → 重置 `busy` → `PRAGMA wal_checkpoint(TRUNCATE)`，日志会打印 `收到停机信号` 与 `服务已停止`。systemd/docker 的 `stop` 默认就是 SIGTERM。
