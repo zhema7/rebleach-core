@@ -59,6 +59,10 @@ impl ModelRunner {
             external_task_id: None,
             settings: self.settings.clone(),
             shots_dir,
+            target: super::target::ExecutionTarget::Foreground,
+            seat: None,
+            grant: None,
+            approval: super::ApprovalMode::Runtime,
         };
 
         let mut messages = vec![

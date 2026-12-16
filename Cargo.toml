@@ -12,7 +12,7 @@ version = "0.4.2"
 edition = "2024"
 license = "LicenseRef-PolyForm-Strict-1.0.0"
 repository = "https://github.com/zhema7/rebleach-core"
-rust-version = "1.80"
+rust-version = "1.88"
 
 [profile.release]
 opt-level = 3

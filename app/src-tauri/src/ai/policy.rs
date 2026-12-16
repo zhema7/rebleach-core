@@ -1,9 +1,12 @@
 // 工具权限策略。具体审批等待在 ToolContext 中执行，这里集中风险判断，
 // 便于后续中心网关复用同一套能力模型。
 
+use serde::{Deserialize, Serialize};
+
 use super::PermissionMode;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Risk {
     Read,
     Normal,
@@ -16,6 +19,15 @@ impl Risk {
             Self::Read => "read",
             Self::Normal => "normal",
             Self::High => "high",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "read" => Some(Self::Read),
+            "normal" => Some(Self::Normal),
+            "high" => Some(Self::High),
+            _ => None,
         }
     }
 }

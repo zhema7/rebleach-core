@@ -1,9 +1,13 @@
 // AI 智能体工具运行时：会话门面、权限审批、审计、MCP 与模型循环。
 // 该模块只在 controller 构建中启用，agent 安装包不包含智能体能力。
 
+pub mod audit;
 pub mod bridge;
+pub mod grant;
+pub mod mcp;
 pub mod model;
 pub mod policy;
+pub mod target;
 pub mod tools;
 pub mod vision;
 
@@ -135,14 +139,34 @@ pub struct TaskControl {
     pub started: Instant,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AgentRuntime {
     inner: Arc<Mutex<RuntimeInner>>,
     /// 内置模型与外部 MCP 共用，保证同一桌面的自动操作严格串行。
     operation: Arc<tokio::sync::Mutex<()>>,
+    audit: Arc<dyn audit::AuditSink>,
+}
+
+impl Default for AgentRuntime {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RuntimeInner::default())),
+            operation: Arc::new(tokio::sync::Mutex::new(())),
+            audit: audit::default_sink(),
+        }
+    }
 }
 
 impl AgentRuntime {
+    /// 测试或宿主自定义审计管线时使用。
+    pub fn with_audit_sink(audit: Arc<dyn audit::AuditSink>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RuntimeInner::default())),
+            operation: Arc::new(tokio::sync::Mutex::new(())),
+            audit,
+        }
+    }
+
     pub fn start_task(&self) -> Result<TaskControl, String> {
         let mut g = self.inner.lock();
         if g.task.is_some() {
@@ -227,7 +251,7 @@ impl AgentRuntime {
             g.events.remove(0);
         }
         drop(g);
-        audit_record(&event);
+        self.audit.record(&event);
     }
 
     pub fn events_since(&self, after: usize) -> (Vec<Value>, usize) {
@@ -242,17 +266,22 @@ impl AgentRuntime {
         (events, next)
     }
 
-    pub fn request_approval(
-        &self,
-        req: ApprovalRequest,
-    ) -> oneshot::Receiver<bool> {
+    pub fn request_approval(&self, req: ApprovalRequest) -> oneshot::Receiver<bool> {
         let (tx, rx) = oneshot::channel();
-        self.inner.lock().pending.push(PendingApproval { request: req, tx });
+        self.inner
+            .lock()
+            .pending
+            .push(PendingApproval { request: req, tx });
         rx
     }
 
     pub fn pending_approvals(&self) -> Vec<ApprovalRequest> {
-        self.inner.lock().pending.iter().map(|p| p.request.clone()).collect()
+        self.inner
+            .lock()
+            .pending
+            .iter()
+            .map(|p| p.request.clone())
+            .collect()
     }
 
     pub fn decide(&self, decision: ApprovalDecision) -> Result<(), String> {
@@ -264,7 +293,8 @@ impl AgentRuntime {
             .ok_or("审批请求不存在或已超时")?;
         let p = g.pending.remove(pos);
         if decision.approved && decision.remember && p.request.tool != "rb_exec" {
-            g.approvals.push((p.request.task_id.clone(), p.request.tool.clone()));
+            g.approvals
+                .push((p.request.task_id.clone(), p.request.tool.clone()));
         }
         let approved = decision.approved;
         let event = json!({
@@ -283,7 +313,7 @@ impl AgentRuntime {
         let tx = p.tx;
         drop(g);
         let _ = tx.send(approved);
-        audit_record(&event);
+        self.audit.record(&event);
         Ok(())
     }
 
@@ -304,6 +334,18 @@ impl AgentRuntime {
     }
 }
 
+/// 审批由谁完成：
+/// - `Runtime`：现有行为，走控制器 UI / 120s 超时；
+/// - `Preapproved`：MCP MRTR 或任务 Grant 已批准，直接执行；
+/// - `Denied`：端侧策略/用户拒绝，工具必须返回错误。
+#[derive(Debug, Clone, Default)]
+pub enum ApprovalMode {
+    #[default]
+    Runtime,
+    Preapproved,
+    Denied(String),
+}
+
 pub struct ToolContext {
     pub session: Arc<dyn AgentSession>,
     pub runtime: AgentRuntime,
@@ -312,6 +354,13 @@ pub struct ToolContext {
     pub external_task_id: Option<String>,
     pub settings: AiSettings,
     pub shots_dir: std::path::PathBuf,
+    /// 本次动作的目标执行面。默认前台，保持现有工具行为。
+    pub target: target::ExecutionTarget,
+    /// L2 Seat 实现；未注入时拒绝 Seat 目标，绝不静默回退前台。
+    pub seat: Option<Arc<dyn target::SeatSession>>,
+    /// 任务级授权；None 表示走旧行为，仅用于兼容，不是推荐路径。
+    pub grant: Option<Arc<grant::TaskGrant>>,
+    pub approval: ApprovalMode,
 }
 
 impl ToolContext {
@@ -326,19 +375,31 @@ impl ToolContext {
         summary: String,
         args: Value,
     ) -> Result<(), String> {
-        let _ = risk;
-        let risk_enum = match risk {
-            "high" => policy::Risk::High,
-            "normal" => policy::Risk::Normal,
-            _ => policy::Risk::Read,
-        };
+        if let ApprovalMode::Denied(reason) = &self.approval {
+            return Err(reason.clone());
+        }
+        let risk_enum = policy::Risk::parse(risk).unwrap_or(policy::Risk::High);
+        // Grant 是硬边界：即使外部 MRTR 已批准，也不能越过任务范围。
+        if let Some(grant) = &self.grant {
+            grant
+                .check(tool, risk_enum, &self.target, now_ms())
+                .map_err(|err| err.to_string())?;
+        }
+        if matches!(&self.approval, ApprovalMode::Preapproved) {
+            return Ok(());
+        }
         if !policy::should_confirm(self.settings.permission_mode, risk_enum) {
             return Ok(());
         }
         let Some(task) = self.task.as_ref() else {
             // MCP 没有内置任务时仍需审批；使用每次连接独立的任务 ID。
-            let task_id = self.external_task_id.clone().unwrap_or_else(|| "mcp-external".into());
-            return self.approve_external(&task_id, tool, risk, summary, args).await;
+            let task_id = self
+                .external_task_id
+                .clone()
+                .unwrap_or_else(|| "mcp-external".into());
+            return self
+                .approve_external(&task_id, tool, risk, summary, args)
+                .await;
         };
         if self.runtime.is_cancelled(task) {
             return Err("任务已停止".into());
@@ -358,7 +419,11 @@ impl ToolContext {
         };
         let mut audit_req = req.clone();
         audit_req.args = redacted_args(&audit_req.tool, audit_req.args);
-        self.runtime.push_event(&task.id, "approval_request", json!({ "request": audit_req }));
+        self.runtime.push_event(
+            &task.id,
+            "approval_request",
+            json!({ "request": audit_req }),
+        );
         let rx = self.runtime.request_approval(req.clone());
         let mut cancel_rx = task.cancel.subscribe();
         let timeout = tokio::time::sleep(APPROVAL_TIMEOUT);
@@ -407,7 +472,11 @@ impl ToolContext {
         };
         let mut audit_req = req.clone();
         audit_req.args = redacted_args(&audit_req.tool, audit_req.args);
-        self.runtime.push_event(&task_id, "approval_request", json!({ "request": audit_req }));
+        self.runtime.push_event(
+            &task_id,
+            "approval_request",
+            json!({ "request": audit_req }),
+        );
         let rx = self.runtime.request_approval(req.clone());
         match tokio::time::timeout(APPROVAL_TIMEOUT, rx).await {
             Ok(Ok(true)) => Ok(()),
@@ -428,22 +497,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn audit_record(event: &Value) {
-    // 审计只保存已脱敏的事件；截图 base64 和完整命令不会进入这里。
-    let Ok(dir) = crate::ctlcfg::config_dir() else { return };
-    if std::fs::create_dir_all(&dir).is_err() { return; }
-    let path = dir.join("agent-audit.jsonl");
-    if std::fs::metadata(&path).map(|m| m.len() > 8 * 1024 * 1024).unwrap_or(false) {
-        let _ = std::fs::rename(&path, dir.join("agent-audit.1.jsonl"));
-    }
-    let Ok(mut line) = serde_json::to_string(event) else { return };
-    line.push('\n');
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(line.as_bytes());
-    }
-}
-
 pub fn redacted_args(tool: &str, args: Value) -> Value {
     let mut v = args;
     if let Some(obj) = v.as_object_mut() {
@@ -459,15 +512,29 @@ pub fn redacted_args(tool: &str, args: Value) -> Value {
                         obj.insert(key.into(), json!(short));
                     }
                 } else if key == "text" {
-                    let count = obj.get(key).and_then(|x| x.as_str()).map(|s| s.chars().count());
-                    obj.insert(key.into(), json!(count.map(|n| format!("<{n} 个字符>")).unwrap_or_else(|| "******".into())));
+                    let count = obj
+                        .get(key)
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.chars().count());
+                    obj.insert(
+                        key.into(),
+                        json!(
+                            count
+                                .map(|n| format!("<{n} 个字符>"))
+                                .unwrap_or_else(|| "******".into())
+                        ),
+                    );
                 } else {
                     obj.insert(key.into(), json!("******"));
                 }
             }
         }
         if tool == "rb_type" {
-            if let Some(n) = obj.get("text").and_then(|x| x.as_str()).map(|s| s.chars().count()) {
+            if let Some(n) = obj
+                .get("text")
+                .and_then(|x| x.as_str())
+                .map(|s| s.chars().count())
+            {
                 obj.insert("text".into(), json!(format!("<{n} 个字符>")));
             }
         }

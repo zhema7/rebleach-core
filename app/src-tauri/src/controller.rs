@@ -1191,6 +1191,11 @@ pub fn run() {
                     shots_dir: ctlcfg::config_dir()?.join("agent-shots"),
                     token: token.clone(),
                     client_id: uuid::Uuid::new_v4().simple().to_string(),
+                    grants: Arc::new(crate::ai::grant::InMemoryGrantStore::new()),
+                    seat: None,
+                    target: Arc::new(parking_lot::Mutex::new(
+                        crate::ai::target::ExecutionTarget::Foreground,
+                    )),
                 };
                 match crate::ai::bridge::start_http(bridge_state) {
                     Ok(port) => {

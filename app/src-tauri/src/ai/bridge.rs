@@ -1,15 +1,16 @@
 // 本机 MCP 桥：stdio 适配器通过 127.0.0.1 调用正在运行的主控端。
 // 不在 stdio 进程里建立第二条 WebRTC 会话。
 
-use std::io::{BufRead, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
+use super::grant::{GrantStore, InMemoryGrantStore};
+use super::target::{ExecutionTarget, SeatSession};
 use super::tools::{AgentSession, Tools};
-use super::{AgentRuntime, AiSettings, ToolContext};
+use super::{AgentRuntime, AiSettings, ApprovalMode, ToolContext};
 
 #[derive(Clone)]
 pub struct BridgeState {
@@ -20,6 +21,12 @@ pub struct BridgeState {
     pub token: String,
     /// 每个 stdio MCP 进程独立；HTTP 直连测试可使用固定值。
     pub client_id: String,
+    /// 任务级授权；接口先行，默认空 store（保持旧行为）。
+    pub grants: Arc<InMemoryGrantStore>,
+    /// L2 Seat 实现；None 时 Seat 目标明确失败。
+    pub seat: Option<Arc<dyn SeatSession>>,
+    /// 当前执行面；可通过 `app/target/set` 切换，默认前台。
+    pub target: Arc<Mutex<ExecutionTarget>>,
 }
 pub struct LocalBridge {
     pub port: u16,
@@ -101,7 +108,10 @@ async fn handle_connection(stream: std::net::TcpStream, state: BridgeState) -> R
             }
             if k.eq_ignore_ascii_case("x-rebleach-client") {
                 let id = v.trim();
-                if id.len() >= 8 && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                if id.len() >= 8
+                    && id.len() <= 64
+                    && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
                     client_id = Some(id.to_string());
                 }
             }
@@ -121,7 +131,10 @@ async fn handle_connection(stream: std::net::TcpStream, state: BridgeState) -> R
         }
         while raw.len() < header_end + content_len {
             let need = (header_end + content_len - raw.len()).min(tmp.len());
-            let n = stream.read(&mut tmp[..need]).await.map_err(|e| e.to_string())?;
+            let n = stream
+                .read(&mut tmp[..need])
+                .await
+                .map_err(|e| e.to_string())?;
             if n == 0 {
                 return Err("请求体不完整".into());
             }
@@ -154,7 +167,10 @@ async fn handle_connection(stream: std::net::TcpStream, state: BridgeState) -> R
         "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(response.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream
+        .write_all(response.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -177,29 +193,130 @@ pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Resul
                 .collect::<Vec<_>>();
             Ok(json!({ "tools": tools }))
         }
-        "mcp/tools/call" => {
-            let name = params.get("name").and_then(|v| v.as_str()).ok_or("缺少 name")?;
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        "mcp/tools/meta" => {
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少 name")?;
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let risk = Tools::risk(name, &args);
+            let summary = super::tools::action_summary(name, &args);
             let settings = state.settings.lock().clone();
+            let risk_enum = super::policy::Risk::parse(risk).unwrap_or(super::policy::Risk::High);
+            let requires_approval =
+                super::policy::should_confirm(settings.permission_mode, risk_enum);
+            let task_id = format!("mcp-{}", state.client_id);
+            let target = state.target.lock().clone();
+            let grant_error = state.grants.get(&task_id).and_then(|grant| {
+                grant
+                    .check(name, risk_enum, &target, super::now_ms())
+                    .err()
+                    .map(|err| err.to_string())
+            });
+            Ok(json!({
+                "risk": risk,
+                "summary": summary,
+                "requires_approval": requires_approval,
+                "grant_error": grant_error,
+            }))
+        }
+        "mcp/tools/deny" => {
+            let name = params
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let task_id = format!("mcp-{}", state.client_id);
+            state.runtime.push_event(
+                &task_id,
+                "approval_decision",
+                json!({
+                    "tool": name,
+                    "approved": false,
+                    "source": "mcp-mrtr",
+                    "reason": params.get("reason").and_then(|v| v.as_str()).unwrap_or("declined"),
+                }),
+            );
+            Ok(json!({ "recorded": true }))
+        }
+        "mcp/tools/call" => {
+            let name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少 name")?;
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let approved = params
+                .get("approved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let settings = state.settings.lock().clone();
+            let task_id = format!("mcp-{}", state.client_id);
             let ctx = ToolContext {
                 session: state.session.clone(),
                 runtime: state.runtime.clone(),
                 task: None,
-                external_task_id: Some(format!("mcp-{}", state.client_id)),
+                external_task_id: Some(task_id.clone()),
                 settings,
                 shots_dir: state.shots_dir.clone(),
+                target: state.target.lock().clone(),
+                seat: state.seat.clone(),
+                grant: state.grants.get(&task_id),
+                approval: if approved {
+                    ApprovalMode::Preapproved
+                } else {
+                    ApprovalMode::Runtime
+                },
             };
+            state.runtime.push_event(
+                &task_id,
+                "tool_call",
+                json!({
+                    "tool": name,
+                    "target": ctx.target,
+                    "args": super::redacted_args(name, args.clone()),
+                    "source": "mcp",
+                }),
+            );
+            if approved {
+                state.runtime.push_event(
+                    &task_id,
+                    "approval_decision",
+                    json!({ "tool": name, "approved": true, "source": "mcp-mrtr" }),
+                );
+            }
             let result = match Tools::call(&ctx, name, args).await {
                 Ok(v) => v,
                 Err(e) => {
+                    state.runtime.push_event(
+                        &task_id,
+                        "tool_result",
+                        json!({ "tool": name, "is_error": true, "error": e }),
+                    );
                     return Ok(json!({
                         "content": [{ "type": "text", "text": e }],
                         "isError": true
                     }));
                 }
             };
+            state.runtime.push_event(
+                &task_id,
+                "tool_result",
+                json!({
+                    "tool": name,
+                    "is_error": false,
+                    "result": compact_tool_result(&result),
+                }),
+            );
             if name == "rb_screenshot" {
-                let b64 = result.get("image_base64").and_then(|v| v.as_str()).unwrap_or("");
+                let b64 = result
+                    .get("image_base64")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let mut meta = result.clone();
                 if let Some(obj) = meta.as_object_mut() {
                     obj.remove("image_base64");
@@ -220,6 +337,49 @@ pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Resul
                 }))
             }
         }
+        "app/grant/set" => {
+            let raw = params.get("grant").cloned().unwrap_or(params);
+            let mut grant: super::grant::TaskGrant =
+                serde_json::from_value(raw).map_err(|e| format!("grant 参数无效: {e}"))?;
+            if grant.task_id.trim().is_empty() {
+                return Err("grant.task_id 不能为空".into());
+            }
+            if grant.client_id.is_none() {
+                grant.client_id = Some(state.client_id.clone());
+            }
+            state.grants.put(grant.clone());
+            Ok(json!({ "grant": grant }))
+        }
+        "app/grant/get" => {
+            let task_id = params
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("mcp-{}", state.client_id));
+            Ok(json!({ "grant": state.grants.get(&task_id) }))
+        }
+        "app/grant/clear" => {
+            let task_id = params
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少 task_id")?;
+            Ok(json!({ "revoked": state.grants.revoke(task_id) }))
+        }
+        "app/grant/list" => Ok(json!({ "grants": state.grants.snapshot() })),
+        "app/target/set" => {
+            let raw = params.get("target").cloned().unwrap_or(params);
+            let target: ExecutionTarget =
+                serde_json::from_value(raw).map_err(|e| format!("target 参数无效: {e}"))?;
+            *state.target.lock() = target.clone();
+            Ok(json!({ "target": target }))
+        }
+        "app/target/get" => Ok(json!({
+            "target": state.target.lock().clone(),
+            "seat": state.seat.as_ref().map(|seat| seat.status()),
+        })),
+        "app/seat/status" => Ok(json!({
+            "seat": state.seat.as_ref().map(|seat| seat.status()),
+        })),
         "app/approvals/list" => Ok(json!({ "approvals": state.runtime.pending_approvals() })),
         "app/approvals/decide" => {
             let decision: super::ApprovalDecision =
@@ -235,78 +395,24 @@ pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Resul
     }
 }
 
-/// 标准 MCP stdio 入口。每行一个 JSON-RPC 消息（MCP 当前使用换行分隔 JSON）。
+/// 标准 MCP stdio 入口。实现已迁移到 `ai::mcp`（rmcp 2026-07-28）。
 pub fn run_stdio(port: u16, token: &str) -> Result<(), String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let client_id = uuid::Uuid::new_v4().simple().to_string();
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = writeln!(stdout, "{}", json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}}));
-                let _ = stdout.flush();
-                continue;
-            }
-        };
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        // 通知和响应都不需要回复；只有带 id 的请求才生成响应。
-        if id.is_none() {
-            continue;
-        }
-        let id = id.unwrap();
-        let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0", "id": id,
-                "result": {
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "rebleach-controller", "version": env!("CARGO_PKG_VERSION") }
-                }
-            }),
-            "ping" => json!({"jsonrpc":"2.0","id":id,"result":{}}),
-            "tools/list" => {
-                match remote_rpc(&client, port, token, &client_id, "mcp/tools/list", Value::Null) {
-                    Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-                    Err(e) => error_response(id, e),
-                }
-            }
-            "tools/call" => {
-                let params = req.get("params").cloned().unwrap_or(Value::Null);
-                match remote_rpc(&client, port, token, &client_id, "mcp/tools/call", params) {
-                    Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-                    Err(e) => error_response(id, e),
-                }
-            }
-            _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("不支持的方法: {method}")}}),
-        };
-        writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    super::mcp::run_stdio(port, token)
 }
 
-fn error_response(id: Value, message: String) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message}})
-}
-
-fn remote_rpc(
-    client: &reqwest::blocking::Client,
+/// 供 rmcp server（独立 stdio 进程）调用运行中的主控端回环 RPC。
+pub async fn remote_rpc_async(
     port: u16,
     token: &str,
     client_id: &str,
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
     let resp = client
         .post(format!("http://127.0.0.1:{port}/rpc"))
         .bearer_auth(token)
@@ -315,12 +421,37 @@ fn remote_rpc(
             "jsonrpc": "2.0", "id": 1, "method": method, "params": params
         }))
         .send()
-        .map_err(|_| "无法连接正在运行的 Rebleach 主控端，请先打开主控端并连接被控设备".to_string())?;
-    let v: Value = resp.json().map_err(|e| e.to_string())?;
+        .await
+        .map_err(|_| {
+            "无法连接正在运行的 Rebleach 主控端，请先打开主控端并连接被控设备".to_string()
+        })?;
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
     if let Some(error) = v.get("error") {
-        return Err(error.get("message").and_then(|m| m.as_str()).unwrap_or("MCP 调用失败").into());
+        return Err(error
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("MCP 调用失败")
+            .into());
     }
     v.get("result").cloned().ok_or("主控端返回为空".into())
+}
+
+/// 审计里不记录截图/大输出，只记录可判断结果的摘要。
+fn compact_tool_result(result: &Value) -> Value {
+    let mut compact = result.clone();
+    if let Some(obj) = compact.as_object_mut() {
+        obj.remove("image_base64");
+        if let Some(text) = obj.get("output").and_then(|v| v.as_str()) {
+            let short: String = text.chars().take(300).collect();
+            obj.insert("output".into(), json!(short));
+        }
+    }
+    let text = compact.to_string();
+    if text.chars().count() > 1200 {
+        json!({ "truncated": true, "preview": text.chars().take(1200).collect::<String>() })
+    } else {
+        compact
+    }
 }
 
 pub fn read_or_create_token() -> Result<String, String> {
@@ -331,7 +462,8 @@ pub fn read_or_create_token() -> Result<String, String> {
             return Ok(token);
         }
     }
-    let token = uuid::Uuid::new_v4().simple().to_string() + &uuid::Uuid::new_v4().simple().to_string();
+    let token =
+        uuid::Uuid::new_v4().simple().to_string() + &uuid::Uuid::new_v4().simple().to_string();
     std::fs::write(&path, &token).map_err(|e| e.to_string())?;
     Ok(token)
 }

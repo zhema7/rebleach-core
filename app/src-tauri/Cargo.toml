@@ -52,6 +52,11 @@ openh264 = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 uuid = { version = "1", features = ["v4"] }
 
+# MCP 2026-07-28：官方 Rust SDK（server + stdio + MRTR requestState）
+rmcp = { version = "3.15", default-features = false, features = ["server", "transport-io", "request-state"] }
+# 审计 hash-chain
+sha2 = "0.10"
+
 # 被控端 Windows 服务化：SCM 注册 + 服务控制分发（仅 agent feature 用到）
 windows-service = "0.8"
 

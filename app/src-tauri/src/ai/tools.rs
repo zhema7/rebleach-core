@@ -206,6 +206,50 @@ impl Tools {
             {
                 "type": "function",
                 "function": {
+                    "name": "rb_target",
+                    "description": "查看当前执行面（前台/窗口/后台 Seat）、任务授权和 Seat 状态。不会操作桌面。",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "rb_seat_start",
+                    "description": "启动智能体专属后台 Seat（L2 接口）。当前实现可能返回“尚未接线”，不会静默回退到前台。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["hidden_desktop", "child_session", "headless_session"], "default": "child_session" },
+                            "monitor": { "type": "integer", "minimum": 0 },
+                            "user_visible": { "type": "boolean", "default": false }
+                        }
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "rb_seat_observe",
+                    "description": "从后台 Seat 获取一张截图（L2 接口）。不移动用户鼠标，不切换前台。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "max_width": { "type": "integer", "minimum": 640, "maximum": 1920, "default": 1280 }
+                        }
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "rb_seat_stop",
+                    "description": "停止后台 Seat 并释放资源。不会影响用户前台会话。",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "rb_wait",
                     "description": "等待界面或加载过程稳定，然后应重新截图。",
                     "parameters": {
@@ -235,14 +279,24 @@ impl Tools {
     pub fn risk(name: &str, args: &Value) -> &'static str {
         match name {
             "rb_status" | "rb_list_monitors" | "rb_screenshot" | "rb_clipboard_get" | "rb_wait"
-            | "rb_done" => "read",
-            "rb_switch_monitor" => "normal",
+            | "rb_done" | "rb_target" | "rb_seat_observe" => "read",
+            "rb_switch_monitor" | "rb_seat_start" | "rb_seat_stop" => "normal",
             "rb_exec" => "high",
             "rb_key" => {
-                let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-                if ["alt+f4", "control+alt+delete", "control+shift+escape", "win+l", "meta+l"]
-                    .iter()
-                    .any(|k| key.contains(k))
+                let key = args
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if [
+                    "alt+f4",
+                    "control+alt+delete",
+                    "control+shift+escape",
+                    "win+l",
+                    "meta+l",
+                ]
+                .iter()
+                .any(|k| key.contains(k))
                 {
                     "high"
                 } else {
@@ -254,6 +308,12 @@ impl Tools {
     }
 
     pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Result<Value, String> {
+        if !ctx.target.is_foreground() && is_foreground_only(name) {
+            return Err(format!(
+                "目标 {} 尚未接入该工具的执行面；L1/L2 接线前请使用 rb_target / rb_seat_observe / rb_seat_start / rb_seat_stop，或切回前台目标",
+                ctx.target.label()
+            ));
+        }
         let risk = Self::risk(name, &args);
         let summary = action_summary(name, &args);
         ctx.approve(name, risk, summary, args.clone()).await?;
@@ -264,6 +324,7 @@ impl Tools {
             "rb_status" => Ok(json!({
                 "device_id": ctx.device_id(),
                 "connected": ctx.session.connected(),
+                "target": ctx.target,
                 "frame": ctx.session.last_frame().map(|f| json!({
                     "width": f.width,
                     "height": f.height,
@@ -271,6 +332,86 @@ impl Tools {
                 })),
                 "monitors": ctx.session.monitors(),
             })),
+            "rb_target" => {
+                let grant = ctx.grant.as_ref().map(|grant| {
+                    json!({
+                        "id": grant.id,
+                        "task_id": grant.task_id,
+                        "client_id": grant.client_id,
+                        "risk_ceiling": grant.risk_ceiling,
+                        "allowed_tools": grant.allowed_tools,
+                        "allowed_targets": grant.allowed_targets,
+                        "expires_at_ms": grant.expires_at_ms,
+                        "revoked": grant.revoked,
+                    })
+                });
+                let seat = ctx.seat.as_ref().map(|seat| seat.status());
+                Ok(json!({
+                    "target": ctx.target,
+                    "approval": format!("{:?}", ctx.approval),
+                    "grant": grant,
+                    "seat": seat,
+                    "note": "Seat 未注入时 L2 操作会明确失败，不会静默回退前台。"
+                }))
+            }
+            "rb_seat_start" => {
+                let seat = ctx
+                    .seat
+                    .as_ref()
+                    .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
+                let kind = match args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("child_session")
+                {
+                    "hidden_desktop" => super::target::SeatKind::HiddenDesktop,
+                    "headless_session" => super::target::SeatKind::HeadlessSession,
+                    _ => super::target::SeatKind::ChildSession,
+                };
+                let status = seat
+                    .start(super::target::SeatStartRequest {
+                        kind,
+                        monitor: args
+                            .get("monitor")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32),
+                        user_visible: args
+                            .get("user_visible")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    })
+                    .await?;
+                Ok(json!({ "status": "accepted", "seat": status }))
+            }
+            "rb_seat_observe" => {
+                let seat = ctx
+                    .seat
+                    .as_ref()
+                    .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
+                let max_width = args
+                    .get("max_width")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1280)
+                    .clamp(640, 1920) as u32;
+                let observation = seat.observe(max_width).await?;
+                Ok(json!({
+                    "seat_id": seat.id(),
+                    "capture_id": observation.capture_id,
+                    "mime": observation.mime,
+                    "width": observation.width,
+                    "height": observation.height,
+                    "image_base64": observation.image_base64,
+                    "active_window": observation.active_window,
+                }))
+            }
+            "rb_seat_stop" => {
+                let seat = ctx
+                    .seat
+                    .as_ref()
+                    .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
+                seat.stop().await?;
+                Ok(json!({ "status": "stopped", "seat": seat.status() }))
+            }
             "rb_list_monitors" => Ok(json!({ "monitors": ctx.session.monitors() })),
             "rb_switch_monitor" => {
                 let index = require_u32(&args, "index")?;
@@ -278,16 +419,24 @@ impl Tools {
                 if !known {
                     return Err(format!("显示器 #{index} 不存在，请先调用 rb_list_monitors"));
                 }
-                ctx.session.send_control(ControlMsg::SwitchMonitor { index }).await?;
+                ctx.session
+                    .send_control(ControlMsg::SwitchMonitor { index })
+                    .await?;
                 ctx.session.invalidate_visual();
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                Ok(accepted("switch_monitor", json!({
-                    "index": index,
-                    "note": "已请求切换；必须重新 rb_screenshot，旧坐标已失效。"
-                })))
-            },
+                Ok(accepted(
+                    "switch_monitor",
+                    json!({
+                        "index": index,
+                        "note": "已请求切换；必须重新 rb_screenshot，旧坐标已失效。"
+                    }),
+                ))
+            }
             "rb_screenshot" => {
-                let max_width = args.get("max_width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
+                let max_width = args
+                    .get("max_width")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1280) as u32;
                 let frame = ctx.session.screenshot(max_width.clamp(640, 1920)).await?;
                 let path = save_shot(&ctx.shots_dir, &frame.jpeg)?;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
@@ -310,18 +459,36 @@ impl Tools {
             "rb_click" => {
                 let x = require_u32(&args, "x")?;
                 let y = require_u32(&args, "y")?;
-                let button = match args.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
+                let button = match args
+                    .get("button")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("left")
+                {
                     "right" => 1,
                     "middle" => 2,
                     _ => 0,
                 };
                 let (rx, ry) = ctx.session.map_screenshot_point(x, y)?;
-                ctx.session.send_control(ControlMsg::MouseMove { x: rx, y: ry }).await?;
-                ctx.session.send_control(ControlMsg::MouseDown { b: button }).await?;
-                ctx.session.send_control(ControlMsg::MouseUp { b: button }).await?;
-                if args.get("double").and_then(|v| v.as_bool()).unwrap_or(false) {
-                    ctx.session.send_control(ControlMsg::MouseDown { b: button }).await?;
-                    ctx.session.send_control(ControlMsg::MouseUp { b: button }).await?;
+                ctx.session
+                    .send_control(ControlMsg::MouseMove { x: rx, y: ry })
+                    .await?;
+                ctx.session
+                    .send_control(ControlMsg::MouseDown { b: button })
+                    .await?;
+                ctx.session
+                    .send_control(ControlMsg::MouseUp { b: button })
+                    .await?;
+                if args
+                    .get("double")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    ctx.session
+                        .send_control(ControlMsg::MouseDown { b: button })
+                        .await?;
+                    ctx.session
+                        .send_control(ControlMsg::MouseUp { b: button })
+                        .await?;
                 }
                 wait_after_action().await;
                 Ok(accepted("click", json!({ "x": x, "y": y })))
@@ -330,8 +497,13 @@ impl Tools {
                 let x = require_u32(&args, "x")?;
                 let y = require_u32(&args, "y")?;
                 let (rx, ry) = ctx.session.map_screenshot_point(x, y)?;
-                ctx.session.send_control(ControlMsg::MouseMove { x: rx, y: ry }).await?;
-                Ok(accepted("move", json!({ "x": x, "y": y, "remote_x": rx, "remote_y": ry })))
+                ctx.session
+                    .send_control(ControlMsg::MouseMove { x: rx, y: ry })
+                    .await?;
+                Ok(accepted(
+                    "move",
+                    json!({ "x": x, "y": y, "remote_x": rx, "remote_y": ry }),
+                ))
             }
             "rb_scroll" => {
                 let dy = args.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -343,7 +515,10 @@ impl Tools {
                 Ok(accepted("scroll", json!({ "dy": dy })))
             }
             "rb_type" => {
-                let text = args.get("text").and_then(|v| v.as_str()).ok_or("缺少 text")?;
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or("缺少 text")?;
                 type_text(&ctx.session, text).await?;
                 wait_after_action().await;
                 Ok(accepted("type", json!({ "chars": text.chars().count() })))
@@ -359,13 +534,26 @@ impl Tools {
                 "note": "仅包含本会话最近一次同步的远端文本剪贴板；可先在被控端复制。"
             })),
             "rb_clipboard_set" => {
-                let text = args.get("text").and_then(|v| v.as_str()).ok_or("缺少 text")?;
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or("缺少 text")?;
                 ctx.session.set_clipboard(text.into()).await?;
-                Ok(accepted("clipboard_set", json!({ "chars": text.chars().count() })))
+                Ok(accepted(
+                    "clipboard_set",
+                    json!({ "chars": text.chars().count() }),
+                ))
             }
             "rb_exec" => {
-                let command = args.get("command").and_then(|v| v.as_str()).ok_or("缺少 command")?;
-                let secs = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(30).clamp(1, 120);
+                let command = args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .ok_or("缺少 command")?;
+                let secs = args
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30)
+                    .clamp(1, 120);
                 let out = ctx.session.exec(command, Duration::from_secs(secs)).await?;
                 Ok(json!({
                     "output": truncate(&out.text, 16_000),
@@ -374,7 +562,11 @@ impl Tools {
                 }))
             }
             "rb_wait" => {
-                let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(800).clamp(100, 5000);
+                let ms = args
+                    .get("ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(800)
+                    .clamp(100, 5000);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 Ok(json!({ "waited_ms": ms }))
             }
@@ -394,15 +586,21 @@ pub async fn type_text(session: &Arc<dyn AgentSession>, text: &str) -> Result<()
     }
     // ASCII 可逐键输入；空格也走粘贴，避免部分输入法/键盘布局映射不一致。
     // Unicode、换行和长文本同样走剪贴板。
-    let ascii_single_line = text.is_ascii()
-        && !text.contains(['\n', '\r', ' '])
-        && text.len() <= 80;
+    let ascii_single_line =
+        text.is_ascii() && !text.contains(['\n', '\r', ' ']) && text.len() <= 80;
     if ascii_single_line {
         for c in text.chars() {
             // 空格、标点等由被控端按虚拟键映射处理；换行和 Unicode 走粘贴。
             let k = c.to_string();
-            session.send_control(ControlMsg::KeyDown { k: k.clone(), mods: vec![] }).await?;
-            session.send_control(ControlMsg::KeyUp { k, mods: vec![] }).await?;
+            session
+                .send_control(ControlMsg::KeyDown {
+                    k: k.clone(),
+                    mods: vec![],
+                })
+                .await?;
+            session
+                .send_control(ControlMsg::KeyUp { k, mods: vec![] })
+                .await?;
             tokio::time::sleep(Duration::from_millis(8)).await;
         }
         return Ok(());
@@ -431,11 +629,23 @@ pub async fn send_hotkey(session: &Arc<dyn AgentSession>, combo: &str) -> Result
             mods.push(normalized.to_string());
         }
     }
-    session.send_control(ControlMsg::KeyDown { k: key.clone(), mods: mods.clone() }).await?;
+    session
+        .send_control(ControlMsg::KeyDown {
+            k: key.clone(),
+            mods: mods.clone(),
+        })
+        .await?;
     // KeyUp 不负责释放 mods；必须逐个反向松开，否则 Ctrl/Shift 会卡住。
-    session.send_control(ControlMsg::KeyUp { k: key, mods: vec![] }).await?;
+    session
+        .send_control(ControlMsg::KeyUp {
+            k: key,
+            mods: vec![],
+        })
+        .await?;
     for m in mods.into_iter().rev() {
-        session.send_control(ControlMsg::KeyUp { k: m, mods: vec![] }).await?;
+        session
+            .send_control(ControlMsg::KeyUp { k: m, mods: vec![] })
+            .await?;
     }
     Ok(())
 }
@@ -461,25 +671,66 @@ fn accepted(action: &str, extra: Value) -> Value {
     v
 }
 
-fn action_summary(name: &str, args: &Value) -> String {
+fn is_foreground_only(name: &str) -> bool {
+    matches!(
+        name,
+        "rb_screenshot"
+            | "rb_click"
+            | "rb_move"
+            | "rb_scroll"
+            | "rb_type"
+            | "rb_key"
+            | "rb_switch_monitor"
+            | "rb_clipboard_get"
+            | "rb_clipboard_set"
+            | "rb_exec"
+    )
+}
+
+pub(crate) fn action_summary(name: &str, args: &Value) -> String {
     match name {
         "rb_click" => format!(
             "点击 ({}, {}) {}",
             args.get("x").and_then(|v| v.as_u64()).unwrap_or(0),
             args.get("y").and_then(|v| v.as_u64()).unwrap_or(0),
-            args.get("button").and_then(|v| v.as_str()).unwrap_or("left")
+            args.get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left")
         ),
         "rb_type" => {
-            let n = args.get("text").and_then(|v| v.as_str()).unwrap_or("").chars().count();
+            let n = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .count();
             format!("输入 {n} 个字符")
         }
-        "rb_key" => format!("发送按键 {}", args.get("key").and_then(|v| v.as_str()).unwrap_or("")),
+        "rb_key" => format!(
+            "发送按键 {}",
+            args.get("key").and_then(|v| v.as_str()).unwrap_or("")
+        ),
         "rb_exec" => format!(
             "执行命令: {}",
-            truncate(args.get("command").and_then(|v| v.as_str()).unwrap_or(""), 220)
+            truncate(
+                args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+                220
+            )
         ),
         "rb_clipboard_set" => "写入远端剪贴板".into(),
-        "rb_scroll" => format!("滚轮 {}", args.get("dy").and_then(|v| v.as_i64()).unwrap_or(0)),
+        "rb_scroll" => format!(
+            "滚轮 {}",
+            args.get("dy").and_then(|v| v.as_i64()).unwrap_or(0)
+        ),
+        "rb_seat_start" => format!(
+            "启动后台 Seat: {}",
+            args.get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("child_session")
+        ),
+        "rb_seat_observe" => "从后台 Seat 截图".into(),
+        "rb_seat_stop" => "停止后台 Seat".into(),
+        "rb_target" => "查看执行面与任务授权".into(),
         _ => name.to_string(),
     }
 }
