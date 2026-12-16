@@ -2,8 +2,9 @@
 // 相比 xcap：会话常驻（只建一次），帧经 ID3D11VideoProcessor 在 GPU 上缩放到编码尺寸，
 // 再拷进常驻 staging 纹理 Map 回读。只回读 1920x1200x4≈9.2MB，且直接拿到 BGRA，
 // 省掉 xcap 每帧新建 staging、全尺寸回读 + 两次 20MB 克隆 + 通道交换的开销。
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -14,10 +15,175 @@ use parking_lot::Mutex;
 /// 然后再启动新的。保证 DDA / GDI / WGC 三种 backend 不会同时跑。
 static ACTIVE_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
-/// DDA 连续重建失败次数：达到阈值后本次进程不再尝试 DDA，直接回退 GDI。
-/// （实测故障时会以每秒数千次的频率重建复制会话，驱动级风暴把整台机器拖死）
-static DDA_FAILS: AtomicU32 = AtomicU32::new(0);
-const DDA_MAX_FAILS: u32 = 2;
+// ============================================================
+// 采集后端降级链状态（P1-1/P1-2/P1-3 修复）
+// ============================================================
+// 1) 顺序可配置：REBLEACH_CAPTURE_ORDER=wgc,dda,gdi（默认即此顺序）
+// 2) 任何一级失败只在「时间窗」内被跳过，窗口过去自动重试，不再是进程级永久跳过
+// 3) 该级稳定出帧后清零失败记录，历史故障不拖累当前会话
+// 4) GDI 兜底运行到退避窗口后由采集线程触发重建，尝试升回 WGC/DDA
+
+/// 某一级后端在滑动时间窗内的失败记录
+struct FailWindow {
+    fails: Mutex<VecDeque<Instant>>,
+    limit: usize,
+    window: Duration,
+}
+
+impl FailWindow {
+    const fn new(limit: usize, window: Duration) -> Self {
+        Self {
+            fails: Mutex::new(VecDeque::new()),
+            limit,
+            window,
+        }
+    }
+
+    /// 窗口内的失败次数（顺带清掉过期记录）
+    fn count(&self) -> usize {
+        let mut f = self.fails.lock();
+        let now = Instant::now();
+        while f
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > self.window)
+        {
+            f.pop_front();
+        }
+        f.len()
+    }
+
+    /// 是否应在本窗口内跳过该级后端
+    fn should_skip(&self) -> bool {
+        self.count() >= self.limit
+    }
+
+    fn record(&self) {
+        let mut f = self.fails.lock();
+        let now = Instant::now();
+        while f
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > self.window)
+        {
+            f.pop_front();
+        }
+        f.push_back(now);
+        // 防御：只保留最近 limit 条，异常抖动不会把队列撑大
+        while f.len() > self.limit {
+            f.pop_front();
+        }
+    }
+
+    fn clear(&self) {
+        self.fails.lock().clear();
+    }
+}
+
+/// DDA 失败窗口：120s 内失败 2 次才跳过（窗口过期后自动再试）。
+/// 旧实现是「一次失败 → 本进程永不再试 DDA」，显卡驱动恢复/锁屏解除后也回不来。
+static DDA_FAILS: FailWindow = FailWindow::new(2, Duration::from_secs(120));
+
+/// WGC 按「显示器 + 时间窗」记忆失败：同一显示器窗口内失败过就跳过，
+/// 避免每次重建都白试一次（IDD/usbmmidd 虚拟屏固定失败）。
+static WGC_FAILS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+const WGC_FAIL_WINDOW: Duration = Duration::from_secs(600);
+
+fn wgc_recently_failed(monitor: &str) -> bool {
+    let mut list = WGC_FAILS.lock();
+    let now = Instant::now();
+    list.retain(|(_, t)| now.duration_since(*t) <= WGC_FAIL_WINDOW);
+    list.iter().any(|(m, _)| m == monitor)
+}
+
+fn wgc_note_failure(monitor: &str) {
+    let mut list = WGC_FAILS.lock();
+    if !list.iter().any(|(m, _)| m == monitor) {
+        list.push((monitor.to_string(), Instant::now()));
+    }
+}
+
+fn wgc_note_success(monitor: &str) {
+    WGC_FAILS.lock().retain(|(m, _)| m != monitor);
+}
+
+/// GDI 兜底起始时刻 + 升回尝试次数（指数退避，升不上去时不至于每 60s 抖动一次）
+static GDI_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+static GDI_UPGRADE_TRIES: AtomicU32 = AtomicU32::new(0);
+
+/// GDI 兜底是否已到「重建一次并尝试升回 WGC/DDA」的时机。
+/// 采集线程每轮轮询（Windows 专属策略，经 capture::upgrade_due 暴露）。
+pub fn upgrade_due() -> bool {
+    let Some(since) = *GDI_SINCE.lock() else {
+        return false;
+    };
+    let backoff = match GDI_UPGRADE_TRIES.load(Ordering::Relaxed) {
+        0 => Duration::from_secs(60),
+        1 => Duration::from_secs(180),
+        2 => Duration::from_secs(300),
+        _ => Duration::from_secs(600),
+    };
+    since.elapsed() >= backoff
+}
+
+fn note_gdi_started() {
+    // 每次落到 GDI 都重置计时；此前已经跑过 GDI 说明这是一次失败的「升回」尝试
+    if GDI_SINCE.lock().replace(Instant::now()).is_some() {
+        GDI_UPGRADE_TRIES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// WGC/DDA 成功：清掉升回状态，下次再降级仍按 60s 起步重试
+fn note_upgraded() {
+    GDI_SINCE.lock().take();
+    GDI_UPGRADE_TRIES.store(0, Ordering::Relaxed);
+}
+
+/// 采集后端级别
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Backend {
+    Wgc,
+    Dda,
+    Gdi,
+}
+
+/// 采集后端优先顺序。默认 WGC → DDA → GDI；可用环境变量覆盖（逗号分隔）：
+///   REBLEACH_CAPTURE_ORDER=wgc,dda,gdi   默认，WGC 优先
+///   REBLEACH_CAPTURE_ORDER=dda,wgc,gdi   WGC 有黄框/兼容问题的机器
+///   REBLEACH_CAPTURE_ORDER=dda,gdi       只用 DDA（GDI 兜底）
+/// GDI 始终保留在末尾，配错环境变量也不会让采集彻底没有兜底。
+fn backend_order() -> &'static [Backend] {
+    static ORDER: std::sync::OnceLock<Vec<Backend>> = std::sync::OnceLock::new();
+    ORDER.get_or_init(|| {
+        let mut v: Vec<Backend> = Vec::new();
+        let raw = std::env::var("REBLEACH_CAPTURE_ORDER").unwrap_or_default();
+        for item in raw.split(',').map(|s| s.trim().to_ascii_lowercase()) {
+            match item.as_str() {
+                "" => {}
+                "wgc" => {
+                    if !v.contains(&Backend::Wgc) {
+                        v.push(Backend::Wgc)
+                    }
+                }
+                "dda" | "dxgi" => {
+                    if !v.contains(&Backend::Dda) {
+                        v.push(Backend::Dda)
+                    }
+                }
+                "gdi" => {
+                    if !v.contains(&Backend::Gdi) {
+                        v.push(Backend::Gdi)
+                    }
+                }
+                other => warn!("🖥️ 未知采集后端 {other}（可选 wgc/dda/gdi），忽略"),
+            }
+        }
+        if v.is_empty() {
+            v.extend([Backend::Wgc, Backend::Dda, Backend::Gdi]);
+        } else if !v.contains(&Backend::Gdi) {
+            v.push(Backend::Gdi);
+        }
+        v
+    })
+}
 
 use anyhow::{Context, Result, anyhow};
 use tracing::{debug, info, warn};
@@ -33,7 +199,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
     D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
@@ -43,7 +210,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
@@ -62,7 +229,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{BOOL, IInspectable, Interface, factory};
 
-use super::{MonitorInfo, ScreenCapture};
+use super::{MonitorInfo, PixelFormat, ScreenCapture, target_fps};
 
 // ============================================================
 // 显示器枚举
@@ -185,6 +352,68 @@ unsafe extern "system" fn enum_monitor(
 // ============================================================
 // 采集会话
 // ============================================================
+// ============================================================
+// WGC 帧率节流（144Hz 屏每帧回读 = 1080p×4B×144 ≈ 1.19GB/s 的内存流量）
+// ============================================================
+// 节流点放在"帧已到、GPU 缩放与回读之前"：丢一帧只花一次 TryGetNextFrame + Close，
+// 不再付出 9.2MB Map/拷贝 + 标量颜色转换的代价（这两项才是高刷屏的真正浪费）。
+//
+// 时间戳一致性：`capture_ts_ms` 由 video.rs 在"真正收到帧"时打点，被丢掉的帧从不进入
+// 那条路径，所以不可能出现"旧时间戳配新帧"；节流本身只用单调时钟测间隔，不读写任何
+// 帧时间戳字段。
+//
+// 按需关键帧：`request_next_frame()` 让下一帧无条件放行。重建采集、切显示器、
+// 编码线程请求 IDR 时都会置位，避免"刚刚画面变了却要等一个节流窗口"。
+
+/// 上一帧放行时刻（同一时刻只有一个活动采集，全局状态足够；每次 start 重置）
+static LAST_KEEP: Mutex<Option<Instant>> = Mutex::new(None);
+/// 下一帧无条件放行
+static FORCE_NEXT: AtomicBool = AtomicBool::new(false);
+/// 因帧率节流丢弃的帧数（诊断/验收用）
+static THROTTLED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// NV12 输出在"运行期"失败过：部分驱动 `CreateVideoProcessorOutputView` 能过，
+/// 但 `VideoProcessorBlt` 每帧都报错。只靠创建时探测发现不了这种驱动。
+/// 连续失败达到阈值后本进程不再尝试 NV12，让下一次重建直接走 BGRA 路径，
+/// 避免"重建 → 同样的 Blt 失败 → 再重建"的死循环。
+static NV12_FAILS: AtomicU32 = AtomicU32::new(0);
+static NV12_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// 记录一次 NV12 转换失败；达到 3 次判定该驱动不可用
+fn note_nv12_failure() {
+    let n = NV12_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n >= 3 && !NV12_DISABLED.swap(true, Ordering::Relaxed) {
+        warn!(
+            "🖥️ NV12 直出连续失败 {n} 次，本进程回退 BGRA 回读（重建采集后生效）"
+        );
+    }
+}
+
+/// 请求下一帧无条件放行（重建采集 / 切屏 / 加密钥帧之后要立刻拿到新画面）
+pub fn request_next_frame() {
+    FORCE_NEXT.store(true, Ordering::Relaxed);
+}
+
+/// 因帧率节流累计丢弃的帧数
+pub fn throttled_frames() -> u64 {
+    THROTTLED_FRAMES.load(Ordering::Relaxed)
+}
+/// 判定这一帧是否放行，并更新上次放行时刻。
+/// 纯本地单调时钟运算，不涉及帧时间戳，因此不会引入时间戳错乱。
+fn keep_frame() -> bool {
+    let interval = Duration::from_micros(1_000_000 / target_fps().max(1));
+    let force = FORCE_NEXT.swap(false, Ordering::Relaxed);
+    let mut last = LAST_KEEP.lock();
+    let due = match *last {
+        None => true, // 首帧必放行
+        Some(t) => force || t.elapsed() >= interval,
+    };
+    if due {
+        *last = Some(Instant::now());
+    }
+    due
+}
+
 pub struct Capture {
     pub src_w: u32,
     pub src_h: u32,
@@ -208,16 +437,23 @@ pub struct Capture {
     dda_stop: Option<Arc<AtomicBool>>,
     /// 实际生效的采集后端（日志/排查用）：dda | wgc | gdi
     pub backend: &'static str,
+    /// 回读帧的像素布局：NV12（GPU 直出，编码器直接吃）或 BGRA（GDI / 回退路径）
+    pub fmt: PixelFormat,
 }
 
 impl Capture {
-    /// 建立采集会话。后端优先顺序：**DXGI 桌面复制 (DDA)** → GDI。
-    /// WGC 在本机（4K TV + 虚拟显示器共存）上 `CreateForMonitor` 固定返回 0x80070424，
-    /// 已从 fallback 链中移除。详见 P1-2 修复说明。
+    /// 建立采集会话。后端顺序默认 **WGC → DXGI 桌面复制 (DDA) → GDI**，
+    /// 可用 `REBLEACH_CAPTURE_ORDER` 覆盖（见 `backend_order`）。
+    ///
+    /// 每一级的失败都只在时间窗内记忆（`FailWindow` / `WGC_FAILS`），窗口过期后
+    /// 下次重建会自动重试；不再有「一次失败本进程永久跳过」的行为。
     ///
     /// 全局独占：start_for 先停掉任何还在跑的旧采集线程（互斥锁），
     /// 再启动新的，保证同一时刻只有一个 backend。
     pub fn start_for(monitor: Option<usize>) -> Result<Self> {
+        // 帧率节流状态属于"这一次采集"：重建时清零，首帧必放行
+        *LAST_KEEP.lock() = None;
+        FORCE_NEXT.store(false, Ordering::Relaxed);
         // —— 全局独占：先停上一个 ——
         if let Some(old) = ACTIVE_STOP.lock().take() {
             info!("🖥️ 停掉上一个采集后端，准备启动新的");
@@ -260,43 +496,79 @@ impl Capture {
             }
         }
 
-        // —— 后端 1：DXGI 桌面复制 ——
-        match Self::start_dda(&monitors) {
-            Ok(c) => {
-                // 注册停止信号
-                if let Some(ref stop) = c.dda_stop {
-                    *ACTIVE_STOP.lock() = Some(stop.clone());
-                }
-                return Ok(c);
-            }
-            Err(e) => {
-                // P1-1 修复：DDA 首次启动 0x80070057 是时序问题（显卡驱动刚就绪前参数错误），
-                // 等 1~2 秒重试一次大概率能成，不要立刻回退 GDI
-                warn!("🖥️ DDA 首次启动失败，1.5s 后重试一次: {e:#}");
-                std::thread::sleep(Duration::from_millis(1500));
-                match Self::start_dda(&monitors) {
+        let order = backend_order();
+        info!("🖥️ 采集后端顺序: {order:?}");
+
+        let mut last_err = anyhow!("没有可用的采集后端");
+        for backend in order {
+            match backend {
+                Backend::Wgc => match Self::start_wgc(&monitors) {
                     Ok(c) => {
-                        if let Some(ref stop) = c.dda_stop {
-                            *ACTIVE_STOP.lock() = Some(stop.clone());
-                        }
+                        note_upgraded();
+                        Self::register_stop(&c);
                         return Ok(c);
                     }
-                    Err(e2) => warn!("🖥️ DDA 重试仍失败: {e2:#}"),
+                    Err(e) => {
+                        warn!("🖥️ WGC 不可用，降级下一级: {e:#}");
+                        last_err = e;
+                    }
+                },
+                Backend::Dda => {
+                    if DDA_FAILS.should_skip() {
+                        warn!(
+                            "🖥️ DDA 近期失败 {} 次（120s 窗口内），本轮跳过；窗口过期后会自动重试",
+                            DDA_FAILS.count()
+                        );
+                        continue;
+                    }
+                    match Self::start_dda_with_retry(&monitors) {
+                        Ok(c) => {
+                            note_upgraded();
+                            Self::register_stop(&c);
+                            return Ok(c);
+                        }
+                        Err(e) => {
+                            DDA_FAILS.record();
+                            warn!(
+                                "🖥️ DDA 不可用（窗口内第 {} 次失败），降级下一级: {e:#}",
+                                DDA_FAILS.count()
+                            );
+                            last_err = e;
+                        }
+                    }
                 }
+                Backend::Gdi => match Self::start_gdi(&monitors) {
+                    Ok(c) => {
+                        Self::register_stop(&c);
+                        return Ok(c);
+                    }
+                    Err(e) => {
+                        warn!("🖥️ GDI 兜底也失败: {e:#}");
+                        last_err = e;
+                    }
+                },
             }
         }
+        Err(last_err)
+    }
 
-        // P1-2 修复：跳过 WGC——在本机（RTX 3080 + Win11 + 虚拟显示器共存）上
-        // CreateForMonitor 固定返回 0x80070424（服务未安装），
-        // 无例外地注定失败，不再浪费启动时间。DDA 不行就直接 GDI。
-        warn!("🖥️ WGC 已跳过（本机固定 0x80070424），直接 GDI 兜底");
-
-        // —— 后端 2：GDI ——
-        let c = Self::start_gdi(&monitors)?;
-        if let Some(ref stop) = c.gdi_stop {
+    /// 登记本次采集的停止信号，下一次 start_for 先把它停掉（全局独占）
+    fn register_stop(c: &Self) {
+        if let Some(stop) = c.gdi_stop.as_ref().or(c.dda_stop.as_ref()) {
             *ACTIVE_STOP.lock() = Some(stop.clone());
         }
-        Ok(c)
+    }
+
+    /// DDA 启动：首次失败等 1.5s 重试一次（显卡驱动刚就绪时 0x80070057 属时序问题）
+    fn start_dda_with_retry(monitors: &[MonitorInfo]) -> Result<Self> {
+        match Self::start_dda(monitors) {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                warn!("🖥️ DDA 首次启动失败，1.5s 后重试一次: {e:#}");
+                std::thread::sleep(Duration::from_millis(1500));
+                Self::start_dda(monitors)
+            }
+        }
     }
 
     /// DXGI 桌面复制后端。
@@ -308,8 +580,11 @@ impl Capture {
     /// 锁屏/UAC/分辨率切换会让复制会话失效（`DXGI_ERROR_ACCESS_LOST`），
     /// 线程内自动重建；重建期间画面由 `recv_timeout` 的 GDI 安全桌面兜底接管。
     fn start_dda(monitors: &[MonitorInfo]) -> Result<Self> {
-        if DDA_FAILS.load(Ordering::Relaxed) >= DDA_MAX_FAILS {
-            return Err(anyhow!("DDA 已连续故障，跳过直接回退 GDI"));
+        if DDA_FAILS.should_skip() {
+            return Err(anyhow!(
+                "DDA 近期已失败 {} 次（120s 窗口内），跳过",
+                DDA_FAILS.count()
+            ));
         }
         let device = create_device()?;
         let context = unsafe { device.GetImmediateContext() }.context("取 D3D11 上下文失败")?;
@@ -342,6 +617,7 @@ impl Capture {
                     continue;
                 }
             };
+            let gpu_format = gpu.fmt();
             let dupl = match unsafe { output.DuplicateOutput(&device) } {
                 Ok(d) => d,
                 Err(e) => {
@@ -370,8 +646,8 @@ impl Capture {
             });
 
             info!(
-                "🖥️ 选用显示器 {} {}x{} → {}x{}（backend=DDA + GPU 下采样）",
-                m.name, src_w, src_h, dst_w, dst_h
+                "🖥️ 选用显示器 {} {}x{} → {}x{}（backend=DDA + GPU 下采样，回读 {:?}）",
+                m.name, src_w, src_h, dst_w, dst_h, gpu_format
             );
             return Ok(Self {
                 src_w,
@@ -389,6 +665,7 @@ impl Capture {
                 gdi_stop: None,
                 dda_stop: Some(stop),
                 backend: "dda",
+                fmt: gpu_format,
             });
         }
         Err(last_err)
@@ -408,6 +685,20 @@ impl Capture {
         // 逐个试建：副屏/虚拟屏上 CreateForMonitor 可能返回 E_INVALIDARG(0x80070057)，
         // IDD 虚拟显示器上还会返回 0x80070424（WGC 不支持间接显示设备）
         for m in monitors {
+            // 间接显示设备（usbmmidd / IddSampleDriver）不在 WGC 支持范围内，直接跳过
+            if m.is_virtual {
+                debug!("🖥️ 显示器 {} 是虚拟显示器，WGC 不支持间接显示，跳过", m.name);
+                continue;
+            }
+            // 同一显示器近期失败过：窗口内不再白试一次
+            if wgc_recently_failed(&m.name) {
+                debug!(
+                    "🖥️ 显示器 {} 近期 WGC 失败过（{}s 窗口内），跳过",
+                    m.name,
+                    WGC_FAIL_WINDOW.as_secs()
+                );
+                continue;
+            }
             let hmon = HMONITOR(m.handle as *mut core::ffi::c_void);
             let item = match unsafe { interop.CreateForMonitor::<GraphicsCaptureItem>(hmon) } {
                 Ok(item) => item,
@@ -416,6 +707,7 @@ impl Capture {
                         "🖥️ 显示器 {} ({}x{}) 创建捕获项失败: {e}",
                         m.name, m.width, m.height
                     );
+                    wgc_note_failure(&m.name);
                     last_err_wgc = Some(anyhow!("CreateForMonitor({}) 失败: {e}", m.name));
                     continue;
                 }
@@ -428,9 +720,11 @@ impl Capture {
                 Ok(g) => g,
                 Err(e) => {
                     warn!("🖥️ 显示器 {} GPU 缩放初始化失败: {e:#}", m.name);
+                    wgc_note_failure(&m.name);
                     continue;
                 }
             };
+            let gpu_format = gpu.fmt();
 
             let pool = match Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &rt_device,
@@ -441,6 +735,7 @@ impl Capture {
                 Ok(p) => p,
                 Err(e) => {
                     warn!("🖥️ 显示器 {} 创建帧池失败: {e}", m.name);
+                    wgc_note_failure(&m.name);
                     continue;
                 }
             };
@@ -456,6 +751,12 @@ impl Capture {
                         };
                         match pool.TryGetNextFrame() {
                             Ok(frame) => {
+                                // 帧率节流：在 GPU 缩放/回读之前丢帧，高刷屏不再逐帧回读
+                                if !keep_frame() {
+                                    THROTTLED_FRAMES.fetch_add(1, Ordering::Relaxed);
+                                    let _ = frame.Close();
+                                    return Ok(());
+                                }
                                 let mut buf = free_rx.try_recv().unwrap_or_default();
                                 let res = gpu.convert(&frame, &mut buf);
                                 // 帧必须在处理完后显式关闭，否则帧池会很快耗尽
@@ -464,7 +765,12 @@ impl Capture {
                                     Ok(()) => {
                                         let _ = tx.try_send(buf);
                                     }
-                                    Err(e) => warn!("采集帧转换失败: {e:#}"),
+                                    Err(e) => {
+                                        if gpu.fmt() == PixelFormat::Nv12 {
+                                            note_nv12_failure();
+                                        }
+                                        warn!("采集帧转换失败: {e:#}");
+                                    }
                                 }
                             }
                             Err(e) => debug!("TryGetNextFrame: {e}"),
@@ -488,13 +794,15 @@ impl Capture {
                 Ok(()) => {}
                 Err(e) => {
                     warn!("🖥️ 显示器 {} 启动捕获失败: {e}", m.name);
+                    wgc_note_failure(&m.name);
                     continue;
                 }
             }
 
+            wgc_note_success(&m.name);
             info!(
-                "🖥️ 选用显示器 {} {}x{} → {}x{}（WGC + GPU 下采样）",
-                m.name, src_w, src_h, dst_w, dst_h
+                "🖥️ 选用显示器 {} {}x{} → {}x{}（WGC + GPU 下采样，回读 {:?}）",
+                m.name, src_w, src_h, dst_w, dst_h, gpu_format
             );
             return Ok(Self {
                 src_w,
@@ -512,15 +820,19 @@ impl Capture {
                 gdi_stop: None,
                 dda_stop: None,
                 backend: "wgc",
+                fmt: gpu_format,
             });
         }
         Err(last_err_wgc.unwrap_or_else(|| anyhow!("所有显示器都无法启动 WGC 采集")))
     }
 
     /// GDI 兜底采集：BitBlt 抓整块显示器再 StretchBlt 缩到编码尺寸。
-    /// WGC 在 IDD/虚拟显示器上不可用（0x80070424），此时仍能出画面，代价是 CPU 回读。
+    /// WGC 在 IDD/虚拟显示器上不可用（0x80070424），DDA 又可能因驱动/锁屏失效，
+    /// 此时仍能出画面，代价是 CPU 回读。运行到退避窗口后会触发一次重建尝试升回
+    /// （见 `upgrade_due`）。
     fn start_gdi(monitors: &[MonitorInfo]) -> Result<Self> {
         let m = monitors.first().ok_or_else(|| anyhow!("没有可用显示器"))?;
+        note_gdi_started();
         let (src_w, src_h) = (m.width, m.height);
         let (dst_w, dst_h) = crate::video::target_size(src_w, src_h);
         let (tx, rx) = sync_channel::<Vec<u8>>(2);
@@ -572,12 +884,18 @@ impl Capture {
             gdi_stop: Some(stop),
             dda_stop: None,
             backend: "gdi",
+            fmt: PixelFormat::Bgra,
         })
     }
 
-    /// 阻塞等下一帧（编码尺寸 BGRA）。采集源关闭时返回 None
+    /// 阻塞等下一帧（编码尺寸，格式见 [`Capture::format`]）。采集源关闭时返回 None
     pub fn recv(&self) -> Option<Vec<u8>> {
         self.rx.recv().ok()
+    }
+
+    /// 本采集会话每帧的像素布局。NV12 时 video.rs 跳过 BGRA→I420，直接交给编码器
+    pub fn format(&self) -> PixelFormat {
+        self.fmt
     }
 
     /// 带超时等帧：超时返回 None（采集循环借此轮询切换显示器的命令），源关闭也返回 None
@@ -633,16 +951,26 @@ impl Capture {
         let _ = self.free_tx.try_send(buf);
     }
 
-    /// GDI 截屏 + StretchBlt 直接缩到编码尺寸（首帧兜底 / GDI 采集线程共用）
+    /// GDI 截屏 + StretchBlt 直接缩到编码尺寸（首帧兜底 / GDI 采集线程共用）。
+    /// 若本会话回读格式是 NV12，这里同步把 BGRA 转成 NV12，保证调用方看到的
+    /// 「缓冲格式 == Capture::format()」这条不变量在兜底路径上也成立。
     fn gdi_snapshot(&self) -> Result<Vec<u8>> {
-        gdi_grab(
+        let bgra = gdi_grab(
             self.origin_x,
             self.origin_y,
             self.src_w,
             self.src_h,
             self.dst_w,
             self.dst_h,
-        )
+        )?;
+        match self.fmt {
+            PixelFormat::Bgra => Ok(bgra),
+            PixelFormat::Nv12 => {
+                let mut nv12 = Vec::new();
+                crate::video::bgra_to_nv12(self.dst_w, self.dst_h, &bgra, &mut nv12);
+                Ok(nv12)
+            }
+        }
     }
 }
 
@@ -750,6 +1078,9 @@ impl ScreenCapture for Capture {
     fn recycle(&self, buf: Vec<u8>) {
         self.recycle(buf);
     }
+    fn format(&self) -> PixelFormat {
+        self.fmt
+    }
 }
 
 impl Drop for Capture {
@@ -814,6 +1145,10 @@ fn dda_loop(
     // DuplicateOutput 却秒成功，不退避会形成每秒数千次的"重建→立即失效"驱动风暴
     let mut rebuilds: u32 = 0;
     let mut last_rebuild: Option<Instant> = None;
+    // 连续健康出帧满 5s 才清零失败窗口：
+    // "启动成功 → 立刻失效"的驱动风暴不能被误判成已恢复，否则失败计数永远攒不起来
+    let mut healthy_since: Option<Instant> = None;
+    let mut fail_cleared = false;
     let mut gpu_ms_avg = 0.0f64;
     let mut gpu_samples: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
@@ -855,6 +1190,9 @@ fn dda_loop(
                                     };
                                 }
                                 Err(e) => {
+                                    if gpu.fmt() == PixelFormat::Nv12 {
+                                        note_nv12_failure();
+                                    }
                                     if last_warn
                                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
                                     {
@@ -870,6 +1208,12 @@ fn dda_loop(
                 }
                 let _ = unsafe { dupl.ReleaseFrame() };
                 rebuilds = 0;
+                // 稳定出帧 5s → 视为 DDA 已恢复，清零失败窗口
+                let hs = *healthy_since.get_or_insert_with(Instant::now);
+                if !fail_cleared && hs.elapsed() >= Duration::from_secs(5) {
+                    DDA_FAILS.clear();
+                    fail_cleared = true;
+                }
                 // 限速到目标帧率
                 if let Some(rest) = interval.checked_sub(t0.elapsed()) {
                     std::thread::sleep(rest);
@@ -885,6 +1229,8 @@ fn dda_loop(
                     || code == DXGI_ERROR_INVALID_CALL
                     || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
                 {
+                    healthy_since = None;
+                    fail_cleared = false;
                     rebuilds += 1;
                     // 关键：重建必须限速（两次至少间隔 500ms），否则会"重建→立刻失效"风暴
                     if let Some(t) = last_rebuild {
@@ -899,9 +1245,9 @@ fn dda_loop(
                     }
                     if rebuilds > 10 {
                         warn!(
-                            "🖥️ DDA 重建过于频繁（{name} 已达 {rebuilds} 次），放弃 DDA 回退 GDI"
+                            "🖥️ DDA 重建过于频繁（{name} 已达 {rebuilds} 次），放弃 DDA 回退下一级"
                         );
-                        DDA_FAILS.fetch_add(1, Ordering::Relaxed);
+                        DDA_FAILS.record();
                         break;
                     }
                     let mut ok = None;
@@ -929,12 +1275,14 @@ fn dda_loop(
                             warn!(
                                 "🖥️ DDA 复制会话重建失败（{name}），线程退出，等上层重建采集"
                             );
-                            DDA_FAILS.fetch_add(1, Ordering::Relaxed);
+                            DDA_FAILS.record();
                             break;
                         }
                     }
                     continue;
                 }
+                healthy_since = None;
+                fail_cleared = false;
                 if last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
                     warn!("DDA 采集失败（{name}）: {e}");
                     last_warn = Some(Instant::now());
@@ -985,11 +1333,21 @@ struct Gpu {
     staging: ID3D11Resource,
     out_view: ID3D11VideoProcessorOutputView,
     in_desc: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    /// 回读格式：NV12（VideoProcessorBlt 直接做色彩空间转换）或 BGRA（回退）
+    fmt: PixelFormat,
     w: u32,
     h: u32,
 }
 
 impl Gpu {
+    fn fmt(&self) -> PixelFormat {
+        self.fmt
+    }
+
+    /// 优先 NV12 直出：BGRA→NV12 的色彩矩阵与 range 由 GPU 的 VideoProcessor 完成，
+    /// CPU 侧不再需要逐像素标量转换（1080p 单帧省 3~6ms 与 9.2MB 读带宽）。
+    /// 驱动不支持 NV12 输出（`CreateVideoProcessorOutputView` / Blt 失败）时整体回退
+    /// 到原来的 BGRA 回读路径，行为与之前完全一致。
     fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -998,6 +1356,61 @@ impl Gpu {
         dst_w: u32,
         dst_h: u32,
     ) -> Result<Self> {
+        // 本进程已判定 NV12 不可用：直接走 BGRA，省掉一次注定失败的尝试
+        if NV12_DISABLED.load(Ordering::Relaxed) {
+            return Self::build(
+                device,
+                context,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                PixelFormat::Bgra,
+            );
+        }
+        match Self::build(
+            device,
+            context,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            PixelFormat::Nv12,
+        ) {
+            Ok(g) => Ok(g),
+            Err(e) => {
+                info!("🖥️ GPU 直出 NV12 不可用（{e:#}），回退 BGRA 回读 + 标量颜色转换");
+                Self::build(
+                    device,
+                    context,
+                    src_w,
+                    src_h,
+                    dst_w,
+                    dst_h,
+                    PixelFormat::Bgra,
+                )
+            }
+        }
+    }
+
+    fn build(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        fmt: PixelFormat,
+    ) -> Result<Self> {
+        // NV12 纹理要求偶数宽高（H.264 亦然）；target_size 已保证偶数，这里再兜一层
+        let (dst_w, dst_h) = match fmt {
+            PixelFormat::Nv12 => ((dst_w & !1).max(2), (dst_h & !1).max(2)),
+            PixelFormat::Bgra => (dst_w, dst_h),
+        };
+        let dxgi_fmt = match fmt {
+            PixelFormat::Nv12 => DXGI_FORMAT_NV12,
+            PixelFormat::Bgra => DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
         let video_device: ID3D11VideoDevice = device.cast().context("取 ID3D11VideoDevice 失败")?;
         let video_context: ID3D11VideoContext =
             context.cast().context("取 ID3D11VideoContext 失败")?;
@@ -1027,6 +1440,7 @@ impl Gpu {
             device,
             dst_w,
             dst_h,
+            dxgi_fmt,
             D3D11_USAGE_DEFAULT,
             D3D11_BIND_RENDER_TARGET.0 as u32,
             0,
@@ -1036,6 +1450,7 @@ impl Gpu {
             device,
             dst_w,
             dst_h,
+            dxgi_fmt,
             D3D11_USAGE_STAGING,
             0,
             D3D11_CPU_ACCESS_READ.0 as u32,
@@ -1073,6 +1488,27 @@ impl Gpu {
             },
         };
 
+        if fmt == PixelFormat::Nv12 {
+            // 颜色矩阵与 range 必须显式指定，不能吃驱动默认值：
+            // 输出 NV12 用 BT.709 + 有限范围（16-235），这是 HD H.264 的事实标准，
+            // 也是主控端 WebCodecs/系统解码器的默认假设；写成 full range 会让
+            // 画面整体压暗、暗部细节丢失（黑电平被当 16 处理）。
+            // D3D11_VIDEO_PROCESSOR_COLOR_SPACE 位域：
+            //   bit0 Usage(0=playback) bit1 RGB_Range(0=full) bit2 YCbCr_Matrix(0=BT.601,1=BT.709)
+            //   bit3 YCbCr_xvYCC(0=off)  bit4-5 Nominal_Range(1=16-235, 2=0-255)
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (1 << 4),
+            };
+            unsafe {
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            }
+            // 输入是 WGC 的 BGRA8（sRGB，全范围）：RGB_Range=0(full)、playback
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+            unsafe {
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+            }
+        }
+
         Ok(Self {
             context: context.clone(),
             video_device,
@@ -1083,6 +1519,7 @@ impl Gpu {
             staging,
             out_view,
             in_desc,
+            fmt,
             w: dst_w,
             h: dst_h,
         })
@@ -1097,7 +1534,8 @@ impl Gpu {
         self.convert_texture(&texture, out)
     }
 
-    /// GPU 缩放到编码尺寸 → Map 回读 BGRA 到调用方缓冲（复用，不重新分配）。
+    /// GPU 缩放到编码尺寸 → Map 回读到调用方缓冲（复用，不重新分配）。
+    /// NV12 模式下 VideoProcessorBlt 同时完成缩放 + 色彩空间转换；BGRA 模式只做缩放。
     /// WGC 与 DDA 两个后端共用。
     fn convert_texture(&self, texture: &ID3D11Texture2D, out: &mut Vec<u8>) -> Result<()> {
         let texture_res: ID3D11Resource = texture.cast()?;
@@ -1137,16 +1575,46 @@ impl Gpu {
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         }
         .context("回读纹理 Map 失败")?;
-        let row_bytes = (self.w * 4) as usize;
-        out.resize(row_bytes * self.h as usize, 0);
+        let pitch = mapped.RowPitch as usize;
+        let w = self.w as usize;
+        let h = self.h as usize;
         unsafe {
             let src = mapped.pData as *const u8;
-            for row in 0..self.h as usize {
-                std::ptr::copy_nonoverlapping(
-                    src.add(row * mapped.RowPitch as usize),
-                    out.as_mut_ptr().add(row * row_bytes),
-                    row_bytes,
-                );
+            match self.fmt {
+                PixelFormat::Bgra => {
+                    let row_bytes = w * 4;
+                    out.resize(row_bytes * h, 0);
+                    for row in 0..h {
+                        std::ptr::copy_nonoverlapping(
+                            src.add(row * pitch),
+                            out.as_mut_ptr().add(row * row_bytes),
+                            row_bytes,
+                        );
+                    }
+                }
+                PixelFormat::Nv12 => {
+                    // NV12 平面布局：Y 平面 h 行（每行 w 字节），紧跟 UV 交织平面
+                    // h/2 行（每行 w 字节）；两个平面共用同一个 RowPitch。
+                    // 打包成"无行填充"的紧凑缓冲，编码器可直接当 stride=w 使用。
+                    let y_bytes = w * h;
+                    let uv_rows = h / 2;
+                    out.resize(y_bytes + w * uv_rows, 0);
+                    for row in 0..h {
+                        std::ptr::copy_nonoverlapping(
+                            src.add(row * pitch),
+                            out.as_mut_ptr().add(row * w),
+                            w,
+                        );
+                    }
+                    let uv_src = src.add(pitch * h);
+                    for row in 0..uv_rows {
+                        std::ptr::copy_nonoverlapping(
+                            uv_src.add(row * pitch),
+                            out.as_mut_ptr().add(y_bytes + row * w),
+                            w,
+                        );
+                    }
+                }
             }
             self.context.Unmap(&self.staging, 0);
         }
@@ -1158,6 +1626,7 @@ fn create_texture(
     device: &ID3D11Device,
     w: u32,
     h: u32,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE,
     bind: u32,
     cpu: u32,
@@ -1167,7 +1636,7 @@ fn create_texture(
         Height: h,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,

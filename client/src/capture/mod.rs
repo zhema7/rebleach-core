@@ -47,7 +47,7 @@ pub trait ScreenCapture {
     fn start_for(monitor: Option<usize>) -> Result<Self>
     where
         Self: Sized;
-    /// 带超时等下一帧（编码尺寸 BGRA）；超时或源关闭返回 None
+    /// 带超时等下一帧（编码尺寸，格式见 [`ScreenCapture::format`]）；超时或源关闭返回 None
     fn recv_timeout(&self, dur: Duration) -> Option<Vec<u8>>;
     /// 首帧：WGC 只在画面变化时出帧，桌面静止可能等不到，超时后用 GDI 兜底
     fn first_frame(&self, timeout: Duration) -> Option<Vec<u8>>;
@@ -55,6 +55,19 @@ pub trait ScreenCapture {
     fn stop(&self);
     /// 归还用完的回读缓冲给采集回调复用
     fn recycle(&self, buf: Vec<u8>);
+    /// 每帧的像素布局（NV12 时调用方跳过 BGRA→I420，直接交给编码器）
+    fn format(&self) -> PixelFormat;
+}
+
+/// 回读帧的像素布局。
+///
+/// `Nv12`：GPU 的 VideoProcessorBlt 直接输出 NV12（BT.709 有限范围），
+/// 编码器可以直接消费，CPU 侧不再做逐像素颜色转换。
+/// `Bgra`：GDI 兜底与"驱动不支持 NV12 输出"时的回退路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Bgra,
+    Nv12,
 }
 
 #[cfg(not(windows))]
@@ -66,6 +79,34 @@ mod windows;
 pub use stub::{Capture, enumerate};
 #[cfg(windows)]
 pub use windows::{Capture, enumerate};
+
+/// GDI 兜底是否已运行到该重建一次、尝试升回 WGC/DDA 的时机。
+/// 采集线程每轮轮询此判定（退避窗口由 Windows 实现内部维护）。
+#[cfg(windows)]
+pub use windows::upgrade_due;
+
+/// 非 Windows 平台只有 stub 后端，不存在"升回"这回事
+#[cfg(not(windows))]
+pub fn upgrade_due() -> bool {
+    false
+}
+
+/// 让下一帧无条件放行，绕过帧率节流（重建采集 / 切屏 / 加密钥帧后用）。
+#[cfg(windows)]
+pub use windows::request_next_frame;
+
+/// 非 Windows 平台没有节流，空实现
+#[cfg(not(windows))]
+pub fn request_next_frame() {}
+
+/// 因帧率节流累计丢弃的帧数（验收指标：144Hz 屏应接近 (144-目标fps)/144）。
+#[cfg(windows)]
+pub use windows::throttled_frames;
+
+#[cfg(not(windows))]
+pub fn throttled_frames() -> u64 {
+    0
+}
 
 #[cfg(test)]
 mod tests {

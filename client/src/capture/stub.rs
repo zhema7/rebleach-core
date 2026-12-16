@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 
-use super::{MonitorInfo, ScreenCapture};
+use super::{MonitorInfo, PixelFormat, ScreenCapture};
 
 /// 枚举显示器：非 Windows 平台暂不支持，返回空列表
 pub fn enumerate() -> Vec<MonitorInfo> {
@@ -39,6 +39,11 @@ impl Capture {
     pub fn stop(&self) {}
 
     pub fn recycle(&self, _buf: Vec<u8>) {}
+
+    /// 非 Windows 平台没有 GPU 直出路径，永远按 BGRA 约定（实际上不会出帧）
+    pub fn format(&self) -> PixelFormat {
+        PixelFormat::Bgra
+    }
 }
 
 impl ScreenCapture for Capture {
@@ -56,5 +61,8 @@ impl ScreenCapture for Capture {
     }
     fn recycle(&self, buf: Vec<u8>) {
         self.recycle(buf);
+    }
+    fn format(&self) -> PixelFormat {
+        self.format()
     }
 }

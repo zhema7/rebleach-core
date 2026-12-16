@@ -10,6 +10,7 @@ use bytes::Bytes;
 use tracing::{debug, error, info, warn};
 
 use crate::capture;
+use crate::capture::PixelFormat;
 use crate::control;
 use crate::protocol::ControlMsg;
 
@@ -63,6 +64,10 @@ pub struct Stats {
     pub bitrate: AtomicU32,
     /// DataChannel 里尚未发出的字节数（send_loop 写入，编码线程据此在编码前丢帧）
     pub backlog: AtomicU64,
+    /// 自适应积压窗口当前值（ms，60~150）：积压超过「码率 × 窗口」就在编码前丢帧
+    pub backlog_window_ms: AtomicU32,
+    /// 自适应积压窗口切换次数（验收集压策略是否在动）
+    pub backlog_window_changes: AtomicU32,
     /// 主控端手动指定画质后为 true：关闭自动码率自适应，避免被立刻改回去
     pub manual: AtomicBool,
     /// 基础目标帧率（会话建立时的 fps，不随降级变化）
@@ -93,9 +98,132 @@ pub struct Stats {
     pub keyframe_done: AtomicU64,
 }
 
-/// 背压水位按"时间"折算：队列里最多允许积压 250ms 的数据。
+/// 背压水位按"时间"折算：队列里最多允许积压多少毫秒的数据。
 /// 固定字节水位在慢链路（如 300kbps 中继）上会变成数秒延迟，必须跟着码率走。
-const BACKLOG_WINDOW_MS: u64 = 250;
+///
+/// 具体窗口值由 [`backlog_window_ms`] 在 60~150ms 之间自适应（A1），
+/// 这里的常量只是启动默认值与上下界。
+pub const BACKLOG_MS_MIN: u32 = 60;
+pub const BACKLOG_MS_MAX: u32 = 150;
+pub const DEFAULT_BACKLOG_MS: u32 = 90;
+
+/// 自适应积压窗口（纯函数，便于单测）。
+///
+/// 目标：在"链路时延大、需要一点缓冲"与"积压越少越跟手"之间取平衡。
+/// - 基准跟随 RTT（带宽时延积越大，允许排队越多）：≤50ms→90，≤120ms→100，
+///   ≤250ms→120，>250ms→150；
+/// - 实测丢包（主控端反馈）说明链路已拥塞，往下压，先把队列排空；
+/// - 本端已经积压超过目标 80% 时再压一档（防止"窗口宽→积压更多→更卡"的正反馈）；
+/// - 每次调用最多移动 15ms（限速），避免丢包率抖动时窗口来回弹。
+///
+/// `prev` 传上一轮窗口值，返回值即为本轮应使用的窗口。
+pub fn backlog_window_ms(rtt_ms: u32, loss_permille: u32, queued_ms: f64, prev: u32) -> u32 {
+    let mut target: i32 = if rtt_ms > 250 {
+        150
+    } else if rtt_ms > 120 {
+        120
+    } else if rtt_ms > 50 {
+        100
+    } else {
+        90
+    };
+    if loss_permille >= 30 {
+        target -= 30; // 3% 丢包：排空优先
+    }
+    if loss_permille >= 80 {
+        target -= 20;
+    }
+    if queued_ms > target as f64 * 0.8 {
+        target = target * 3 / 4;
+    }
+    let target = target.clamp(BACKLOG_MS_MIN as i32, BACKLOG_MS_MAX as i32);
+    let prev = (prev as i32).clamp(BACKLOG_MS_MIN as i32, BACKLOG_MS_MAX as i32);
+    (prev + (target - prev).clamp(-15, 15)) as u32
+}
+
+/// 积压字节按当前码率折算成毫秒（0 码率时返回 0，避免除零）
+pub fn backlog_to_ms(backlog_bytes: u64, bps: u32) -> f64 {
+    backlog_bytes as f64 * 8000.0 / bps.max(150_000) as f64
+}
+
+/// 固定的积压窗口（`RBLEACH_BACKLOG_MS`）：设置后关闭自适应，行为可复现
+fn backlog_fixed_ms() -> Option<u32> {
+    std::env::var("RBLEACH_BACKLOG_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(BACKLOG_MS_MIN, BACKLOG_MS_MAX))
+}
+
+/// `RBLEACH_BACKLOG_ADAPT=0` 关闭自适应（保持上一次的值，便于 A/B 对比）
+fn backlog_adapt_enabled() -> bool {
+    std::env::var("RBLEACH_BACKLOG_ADAPT")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// 每个 5s 统计窗口更新一次积压窗口（A1）。
+///
+/// **回退条件**（放宽到 150ms 并暂停自适应 30s）：
+/// 1. 本窗口「编码前丢帧」超过 20% —— 窗口收得太狠，已经开始掉帧，继续压只会更糟；
+/// 2. 主控端上报的接收帧率 < 10fps —— 对端在"饿死"，需要更多缓冲把链路喂满。
+/// 这两条用来区分"排队造成的延迟"与"丢帧造成的观感损失"：宁可多 50ms 延迟，
+/// 也不要掉帧——掉帧在有损参考链上会放大成整段花屏。
+fn update_backlog_window(
+    stats: &Stats,
+    frames_in: u64,
+    pre_drop: u64,
+    hold_until: &mut Option<Instant>,
+) {
+    if let Some(fixed) = backlog_fixed_ms() {
+        stats.backlog_window_ms.store(fixed, Ordering::Relaxed);
+        return;
+    }
+    if !backlog_adapt_enabled() {
+        return;
+    }
+    if matches!(*hold_until, Some(t) if t > Instant::now()) {
+        return; // 回退期内固定 150ms
+    }
+    let drops_pm = if frames_in == 0 {
+        0
+    } else {
+        pre_drop * 1000 / frames_in
+    };
+    let recv_fps_x10 = stats.remote_fps_x10.load(Ordering::Relaxed);
+    let starved = frames_in > 0 && recv_fps_x10 > 0 && recv_fps_x10 < 100;
+    if drops_pm > 200 || starved {
+        let prev = stats
+            .backlog_window_ms
+            .swap(BACKLOG_MS_MAX, Ordering::Relaxed);
+        *hold_until = Some(Instant::now() + Duration::from_secs(30));
+        stats.backlog_window_changes.fetch_add(1, Ordering::Relaxed);
+        info!(
+            "📐 积压窗口回退 {prev}ms → {BACKLOG_MS_MAX}ms：编码前丢帧 {drops_pm}‰ / 对端 {:.1}fps，暂停自适应 30s",
+            recv_fps_x10 as f32 / 10.0
+        );
+        return;
+    }
+    let prev = stats.backlog_window_ms.load(Ordering::Relaxed);
+    let queued_ms = backlog_to_ms(
+        stats.backlog.load(Ordering::Relaxed),
+        stats.bitrate.load(Ordering::Relaxed),
+    );
+    let next = backlog_window_ms(
+        stats.remote_rtt_ms.load(Ordering::Relaxed),
+        stats.remote_loss_permille.load(Ordering::Relaxed),
+        queued_ms,
+        prev,
+    );
+    if next != prev {
+        stats.backlog_window_ms.store(next, Ordering::Relaxed);
+        stats.backlog_window_changes.fetch_add(1, Ordering::Relaxed);
+        info!(
+            "📐 自适应积压窗口 {prev}ms → {next}ms（rtt={}ms, 丢包 {:.1}%, 积压 {queued_ms:.0}ms）",
+            stats.remote_rtt_ms.load(Ordering::Relaxed),
+            stats.remote_loss_permille.load(Ordering::Relaxed) as f32 / 10.0,
+        );
+    }
+}
 
 impl Stats {
     pub fn new(bitrate: u32) -> Self {
@@ -104,6 +232,8 @@ impl Stats {
             bytes: AtomicU64::new(0),
             bitrate: AtomicU32::new(bitrate),
             backlog: AtomicU64::new(0),
+            backlog_window_ms: AtomicU32::new(DEFAULT_BACKLOG_MS as u32),
+            backlog_window_changes: AtomicU32::new(0),
             manual: AtomicBool::new(false),
             fps_base: AtomicU32::new(30),
             fps_target: AtomicU32::new(30),
@@ -205,7 +335,13 @@ fn level_width(lvl: usize) -> u32 {
 /// 收到 SwitchMonitor 命令时平滑重建采集（编码器随之按新分辨率重建）
 /// 编码线程 → 发送任务的队列容量。故意比 `MAX_SEND_QUEUE` 大：
 /// 发送侧才能在积压时按「丢最旧」裁剪，而不是让编码线程丢新帧。
-pub const SEND_QUEUE_CAP: usize = 8;
+/// 采集→发送队列容量（帧）。
+///
+/// 原值 8 意味着队列本身就能积压 267ms（8 × 33ms），是 P99 延迟的主要来源：
+/// 一旦编码/网络短暂变慢，帧就会在队列里排队而不是被丢弃，用户看到的是"越操作越迟"。
+/// 收到 3（约 100ms）后，超出部分在采集侧直接丢弃——对实时画面来说，
+/// 丢掉过期帧永远优于把它排队发出去。
+pub const SEND_QUEUE_CAP: usize = 3;
 
 pub fn spawn_capture_supervisor(
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
@@ -324,8 +460,101 @@ pub fn restart_agent_process(reason: &str) -> ! {
 }
 
 /// 转换完成的帧 + 采集侧耗时，交给编码线程（流水线）
+/// NV12 帧（GPU 直出）：紧凑布局，Y 平面 `w*h`，紧随 UV 交织平面 `w*h/2`。
+/// 行内无填充（stride == w），编码器可以直接消费。
+#[derive(Debug, Clone)]
+pub struct Nv12Frame {
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u8>,
+}
+
+impl Nv12Frame {
+    pub fn new(w: u32, h: u32) -> Self {
+        Self {
+            w,
+            h,
+            data: vec![0u8; Self::len_of(w, h)],
+        }
+    }
+
+    /// 紧凑 NV12 的字节数
+    pub fn len_of(w: u32, h: u32) -> usize {
+        (w as usize * h as usize) * 3 / 2
+    }
+
+    /// 尺寸不变时完全复用缓冲；变化时按需调整长度
+    fn fit(&mut self, w: u32, h: u32) {
+        if self.w == w && self.h == h {
+            return;
+        }
+        self.w = w;
+        self.h = h;
+        self.data.resize(Self::len_of(w, h), 0);
+    }
+
+    /// 接管一段 NV12 数据（长度匹配时直接拷贝，避免重新分配）
+    fn adopt(&mut self, w: u32, h: u32, src: &[u8]) {
+        self.fit(w, h);
+        let n = Self::len_of(w, h);
+        if src.len() >= n {
+            self.data.copy_from_slice(&src[..n]);
+        } else {
+            self.data.clear();
+            self.data.extend_from_slice(src);
+        }
+    }
+}
+
+/// 编码器输入视图：软件编码器（openh264）吃 I420，硬件编码器（MF）吃 NV12，
+/// 由各后端按需转换，避免在采集侧无条件做两次颜色转换。
+#[derive(Clone, Copy)]
+pub enum FrameView<'a> {
+    I420(&'a I420Frame),
+    Nv12(&'a Nv12Frame),
+}
+
+/// 采集线程 → 编码线程之间传递的帧，缓冲随帧池复用。
+/// 变体与采集格式一致：NV12 直出时不再经过 BGRA→I420 标量转换。
+pub enum CapturedFrame {
+    I420(I420Frame),
+    Nv12(Nv12Frame),
+}
+
+impl CapturedFrame {
+    pub fn view(&self) -> FrameView<'_> {
+        match self {
+            CapturedFrame::I420(f) => FrameView::I420(f),
+            CapturedFrame::Nv12(n) => FrameView::Nv12(n),
+        }
+    }
+}
+
+/// 把一段采集回读数据填进帧缓冲（必要时切换变体）。
+/// 纯函数、无平台 API，便于单测覆盖"格式切换不会串缓冲"。
+fn fill_captured(slot: &mut CapturedFrame, fmt: PixelFormat, w: u32, h: u32, data: &[u8]) {
+    match fmt {
+        PixelFormat::Nv12 => {
+            if !matches!(slot, CapturedFrame::Nv12(_)) {
+                *slot = CapturedFrame::Nv12(Nv12Frame::new(w, h));
+            }
+            if let CapturedFrame::Nv12(n) = slot {
+                n.adopt(w, h, data);
+            }
+        }
+        PixelFormat::Bgra => {
+            if !matches!(slot, CapturedFrame::I420(_)) {
+                *slot = CapturedFrame::I420(I420Frame::new(w, h));
+            }
+            if let CapturedFrame::I420(f) = slot {
+                bgra_to_i420(w, h, data, f);
+            }
+        }
+    }
+}
+
 struct Prepared {
-    frame: I420Frame,
+    frame: CapturedFrame,
     conv_ms: f64,
     wait_ms: f64,
 }
@@ -357,6 +586,7 @@ fn capture_thread(
     let (w, h) = (cap.src_w as i32, cap.src_h as i32);
     let (ew, eh) = (cap.dst_w, cap.dst_h);
     let backend = cap.backend;
+    let cap_fmt = cap.format();
     // 鼠标映射：主控端发来的是编码帧坐标，换算到当前显示器的物理坐标
     control::set_mapping(
         w as f64 / ew as f64,
@@ -367,8 +597,17 @@ fn capture_thread(
     // 记录当前观看的显示器：主控端改分辨率时作用于它；新窗口默认落在这块屏
     control::set_active_monitor(&cap.name, cap.origin_x, cap.origin_y, cap.src_w, cap.src_h);
     info!(
-        "🖥️ 采集启动: 显示器 {}x{} → 编码 {}x{}（backend={} + GPU 下采样 + 转换/编码流水）",
-        w, h, ew, eh, backend
+        "🖥️ 采集启动: 显示器 {}x{} → 编码 {}x{}（backend={} + {} + 转换/编码流水）",
+        w,
+        h,
+        ew,
+        eh,
+        backend,
+        if cap_fmt == PixelFormat::Nv12 {
+            "GPU 直出 NV12"
+        } else {
+            "BGRA 回读 + 标量转换"
+        }
     );
 
     // WGC 只在画面变化时出帧，桌面静止时可能长时间等不到首帧，
@@ -378,8 +617,8 @@ fn capture_thread(
     // 转换（多线程）与编码（单线程）分居两线程：串行时单帧 = 转换 + 编码 ≈ 30 + 17ms，
     // 顶在 19fps；流水后单帧上限只取两者较大值。队列容量 2，编码跟不上时丢新帧保低延迟。
     let (ftx, frx) = std::sync::mpsc::sync_channel::<Prepared>(2);
-    // I420 缓冲池：编码完的缓冲环回采集线程复用，避免每帧重新分配 ~3.5MB
-    let (pool_tx, pool_rx) = std::sync::mpsc::sync_channel::<I420Frame>(2);
+    // I420 / NV12 缓冲池：编码完的缓冲环回采集线程复用，避免每帧重新分配 ~3.5MB
+    let (pool_tx, pool_rx) = std::sync::mpsc::sync_channel::<CapturedFrame>(2);
     let enc_stats = stats.clone();
     let enc = std::thread::spawn(move || {
         encode_loop(
@@ -398,6 +637,11 @@ fn capture_thread(
             info!(
                 "🔁 负载档位变化 → 重建采集（档位 {lvl_now} / 目标宽 {w_now}px / {fps_now}fps）"
             );
+            break CaptureOutcome::Restart;
+        }
+        // GDI 兜底跑满退避窗口后重建一次，尝试升回 WGC/DDA（升不上去则退避时间翻倍）
+        if backend == "gdi" && capture::upgrade_due() {
+            info!("⬆️ GDI 兜底已运行较久，重建采集尝试升回 WGC/DDA");
             break CaptureOutcome::Restart;
         }
         // 画面静止时 WGC 不出帧，recv_timeout 醒来看切换命令，避免命令饿死
@@ -432,11 +676,13 @@ fn capture_thread(
                 }
             }
         };
-        let mut frame = pool_rx
-            .try_recv()
-            .unwrap_or_else(|_| I420Frame::new(ew, eh));
+        let mut frame = pool_rx.try_recv().unwrap_or_else(|_| match cap_fmt {
+            PixelFormat::Nv12 => CapturedFrame::Nv12(Nv12Frame::new(ew, eh)),
+            PixelFormat::Bgra => CapturedFrame::I420(I420Frame::new(ew, eh)),
+        });
         let tc = Instant::now();
-        bgra_to_i420(ew, eh, &buf, &mut frame);
+        // NV12 直出时这一步只是 3.1MB 的平面拷贝；BGRA 路径才是逐像素 YUV 转换
+        fill_captured(&mut frame, cap_fmt, ew, eh, &buf);
         let conv_ms = tc.elapsed().as_secs_f64() * 1000.0;
         // BGRA 回读缓冲环回采集回调复用，省掉每帧 9.2MB 的重新分配
         cap.recycle(buf);
@@ -498,7 +744,9 @@ pub struct EncodedChunk {
 
 /// 视频编码器抽象（编码线程独占使用，故只需 Send）
 pub trait VideoEncoder: Send {
-    fn encode(&mut self, frame: &I420Frame) -> Result<EncodedChunk>;
+    /// 编码一帧。输入可能是 I420（BGRA 采集路径）或 NV12（GPU 直出路径），
+    /// 后端按需转换：openh264 需要 I420，MF 硬件编码器原生吃 NV12。
+    fn encode(&mut self, frame: FrameView<'_>) -> Result<EncodedChunk>;
     /// 请求下一帧输出 IDR（参数集随帧下发）
     fn force_keyframe(&mut self);
     /// 运行中改码率；返回 true 表示已生效，false 表示必须重建编码器
@@ -517,6 +765,8 @@ pub struct OpenH264VideoEncoder {
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
     bps: u32,
+    /// NV12 输入时的 I420 转换缓冲（复用，避免每帧分配 ~3.1MB）
+    scratch: I420Frame,
 }
 
 impl OpenH264VideoEncoder {
@@ -530,14 +780,25 @@ impl OpenH264VideoEncoder {
             sps: None,
             pps: None,
             bps,
+            // NV12 输入时的转换目标（首次使用时按帧尺寸分配）
+            scratch: I420Frame::new(0, 0),
         })
     }
 }
 
 impl VideoEncoder for OpenH264VideoEncoder {
-    fn encode(&mut self, frame: &I420Frame) -> Result<EncodedChunk> {
+    fn encode(&mut self, frame: FrameView<'_>) -> Result<EncodedChunk> {
         use openh264::encoder::FrameType;
-        let bitstream = self.enc.encode(frame).context("H.264 编码失败")?;
+        // openh264 只接受 I420：NV12 直出时在编码线程里做一次平面重排
+        // （比采集侧 BGRA→I420 的逐像素标量转换便宜一个数量级）
+        let i420: &I420Frame = match frame {
+            FrameView::I420(f) => f,
+            FrameView::Nv12(n) => {
+                nv12_to_i420(n, &mut self.scratch);
+                &self.scratch
+            }
+        };
+        let bitstream = self.enc.encode(i420).context("H.264 编码失败")?;
         let key = matches!(bitstream.frame_type(), FrameType::IDR | FrameType::I);
         let mut raw = Vec::with_capacity(64 * 1024);
         bitstream.write_vec(&mut raw);
@@ -641,7 +902,7 @@ fn hwenc_try_create(_w: u32, _h: u32, _fps: u64, _bps: u32) -> Result<Box<dyn Vi
 /// 码率自适应：每帧读取 stats.bitrate，变化时改码率或重建编码器
 fn encode_loop(
     rx: std::sync::mpsc::Receiver<Prepared>,
-    pool_tx: std::sync::mpsc::SyncSender<I420Frame>,
+    pool_tx: std::sync::mpsc::SyncSender<CapturedFrame>,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     fps: u64,
     w: i32,
@@ -679,6 +940,9 @@ fn encode_loop(
     let mut frames_in: u64 = 0;
     let mut frames_sent: u64 = 0;
     let mut skipped: u64 = 0;
+    // 自适应积压窗口（A1）状态
+    let mut pre_drop: u64 = 0; // 本窗口内"编码前丢弃"的帧数（不含编码器主动跳过）
+    let mut hold_until: Option<Instant> = None; // 饿死回退：窗口期内固定 150ms 且不自适应
     let mut bytes_sent: u64 = 0;
     let mut conv_ms: f64 = 0.0;
     let mut enc_ms: f64 = 0.0;
@@ -778,9 +1042,11 @@ fn encode_loop(
 
         // 网络侧背压：DataChannel 里还压着大量未发出的数据时，本帧直接丢弃、不进编码器。
         // 必须在编码前丢：编码后再丢 P 帧会切断参考链，解码端花屏直到下一个 IDR。
-        // 水位按当前码率折成时间（250ms）：慢链路上 96KB 是 3~4 秒，也就成了"卡"的主因。
+        // 水位 = 当前码率 × 自适应窗口（60~150ms，见 backlog_window_ms）：
+        // 固定字节水位在慢链路上会变成数秒延迟，固定毫秒水位又对大 RTT 链路过于激进。
         let backlog = stats.backlog.load(Ordering::Relaxed);
-        let high = ((cur_bps as u64 / 8 * BACKLOG_WINDOW_MS) / 1000).clamp(6_000, 200_000);
+        let win = stats.backlog_window_ms.load(Ordering::Relaxed) as u64;
+        let high = ((cur_bps as u64 / 8 * win) / 1000).clamp(3_000, 200_000);
         let low = (high / 3).max(2_000);
         if backlog > high {
             throttled = true;
@@ -790,6 +1056,7 @@ fn encode_loop(
         if throttled && last_emit.elapsed() < Duration::from_millis(350) {
             let _ = pool_tx.try_send(p.frame);
             skipped += 1;
+            pre_drop += 1;
             continue;
         }
 
@@ -798,6 +1065,8 @@ fn encode_loop(
         if req != stats.keyframe_done.load(Ordering::Relaxed) {
             stats.keyframe_done.store(req, Ordering::Relaxed);
             encoder.force_keyframe();
+            // 采集侧节流不应耽误"按需关键帧"：放行下一帧，让 IDR 用的画面是最新的
+            capture::request_next_frame();
             info!("🖼️ 收到关键帧请求（累计 {req}），强制 IDR");
         }
 
@@ -810,7 +1079,7 @@ fn encode_loop(
         }
 
         let te = Instant::now();
-        let chunk = match encoder.encode(&p.frame) {
+        let chunk = match encoder.encode(p.frame.view()) {
             Ok(c) => c,
             Err(e) => {
                 // 缓冲立刻还给采集线程，避免池子枯竭
@@ -860,6 +1129,7 @@ fn encode_loop(
                     // 如果丢的是 I 帧，下一帧会被编码器自动判定为 P 帧——
                     // 没关系，我们 2s 周期强制 IDR，最多 2 秒就出关键帧了。
                     skipped += 1;
+                    pre_drop += 1;
                     // p 被丢弃，payload 随 p 一起 drop
                     let _ = p;
                     continue;
@@ -887,7 +1157,7 @@ fn encode_loop(
             let avg_enc = enc_ms / n;
             let fps_sent = frames_sent as f64 / secs;
             info!(
-                "📊 采集 {}x{} (backend={}) → {}x{}: {:.1} fps, {:.0} KB/s, 转换 {:.1} + 编码 {:.1} + 等帧 {:.1} ms/帧, 跳过 {}",
+                "📊 采集 {}x{} (backend={}) → {}x{}: {:.1} fps, {:.0} KB/s, 转换 {:.1} + 编码 {:.1} + 等帧 {:.1} ms/帧, 跳过 {} (编码前丢 {}), 积压窗口 {}ms, 节流丢帧 {}",
                 w,
                 h,
                 backend,
@@ -898,8 +1168,13 @@ fn encode_loop(
                 avg_conv,
                 avg_enc,
                 wait_ms / n,
-                skipped
+                skipped,
+                pre_drop,
+                stats.backlog_window_ms.load(Ordering::Relaxed),
+                capture::throttled_frames(),
             );
+            // 自适应积压窗口（A1）：每 5s 统计窗口更新一次，其余帧沿用上一轮的值
+            update_backlog_window(&stats, frames_in, pre_drop, &mut hold_until);
             // 供主控端与降级判定使用的窗口均值
             stats.conv_us.store((avg_conv * 1000.0) as u64, Ordering::Relaxed);
             stats.enc_us.store((avg_enc * 1000.0) as u64, Ordering::Relaxed);
@@ -916,6 +1191,7 @@ fn encode_loop(
             frames_in = 0;
             frames_sent = 0;
             skipped = 0;
+            pre_drop = 0;
             bytes_sent = 0;
             conv_ms = 0.0;
             enc_ms = 0.0;
@@ -1050,8 +1326,11 @@ fn boost_process_priority() {
 // async 发送任务（M1）：媒体通道不可靠无序 + 1100B 分片 + 令牌桶 pacing
 // 队列深度 ≤2 帧，超出丢最旧；每 500ms 按主控端反馈做 AIMD 码率决策
 // ============================================================
-/// 发送队列深度上限（帧）。超出丢最旧的非关键帧
-pub const MAX_SEND_QUEUE: usize = 2;
+/// 发送队列深度上限（帧）。超出丢最旧的非关键帧。
+///
+/// 收到 1：始终只保留"最新一帧"（关键帧优先级仍高于 P 帧，见 `push_frame`），
+/// 等价于"编码出来即发，发不出去就丢"，把排队延迟的上限压到 1 帧（33ms）。
+pub const MAX_SEND_QUEUE: usize = 1;
 
 /// 入队并按 drop-oldest 裁剪：优先保留关键帧
 fn push_frame(queue: &mut VecDeque<Vec<u8>>, frame: Vec<u8>) {
@@ -1066,10 +1345,21 @@ fn push_frame(queue: &mut VecDeque<Vec<u8>>, frame: Vec<u8>) {
     }
 }
 
-/// 令牌桶等待：按目标码率匀速放行 `len` 字节，避免瞬时打满 SCTP 缓冲
-async fn pace(tokens: &mut f64, last: &mut Instant, bps: u32, len: usize) {
+/// 令牌桶的突发额度（字节）。
+///
+/// 原实现允许 200ms 码率的突发额度：2Mbps 下 ≈50KB，一个 IDR 峰值（100–200KB）
+/// 会在 `buffered_amount` 里排成 100–200ms 的队列——正是 A1 里 P99 排队的主要成分。
+/// 收到 20ms（普通帧）/ 80ms（关键帧）：稳态几乎不再成团发送，关键帧仍能尽快起步。
+pub fn pacing_burst_bytes(bps: u32, key: bool) -> f64 {
     let rate = bps.max(150_000) as f64 / 8.0; // B/s
-    let burst = (rate * 0.2).max(2.0 * crate::media::FRAG_BYTES as f64);
+    let window_ms = if key { 80.0 } else { 20.0 };
+    (rate * window_ms / 1000.0).max(3.0 * crate::media::FRAG_BYTES as f64)
+}
+
+/// 令牌桶等待：按目标码率匀速放行 `len` 字节，避免瞬时打满 SCTP 缓冲
+async fn pace(tokens: &mut f64, last: &mut Instant, bps: u32, len: usize, key: bool) {
+    let rate = bps.max(150_000) as f64 / 8.0; // B/s
+    let burst = pacing_burst_bytes(bps, key);
     loop {
         let now = Instant::now();
         *tokens = (*tokens + now.duration_since(*last).as_secs_f64() * rate).min(burst);
@@ -1185,7 +1475,7 @@ async fn send_frame(
     // 关键帧追加 1–2 个 XOR 修复包（阈值见 media::fec_repairs_for）。
     // 旧主控端会把修复包当非法分片直接忽略，因此无需协商。
     for msg in crate::media::fragment_frame_with_fec(seq_v, ts, key, 0, 0, payload) {
-        pace(tokens, last_refill, bps, msg.len()).await;
+        pace(tokens, last_refill, bps, msg.len(), key).await;
         dc.send(&Bytes::from(msg)).await.context("媒体分片发送失败")?;
     }
     Ok(())
@@ -1286,6 +1576,82 @@ pub fn target_size(sw: u32, sh: u32) -> (u32, u32) {
     let w = cap & !1;
     let h = ((sh as u64 * w as u64 / sw as u64) as u32) & !1;
     (w, h.max(2))
+}
+
+/// BGRA → NV12（BT.709 有限范围 16-235），与 GPU `VideoProcessorBlt` 的输出约定一致。
+///
+/// 只在"GPU 直出不可用的兜底帧"（安全桌面 GDI 截屏）上使用，
+/// 以及给单测提供一条可验证的颜色转换路径。系数为标准 BT.709：
+///   Y  = ( 47R + 157G +  16B + 128) >> 8 + 16
+///   Cb = (-26R -  87G + 112B + 128) >> 8 + 128
+///   Cr = (112R - 102G -  10B + 128) >> 8 + 128
+pub fn bgra_to_nv12(w: u32, h: u32, bgra: &[u8], out: &mut Vec<u8>) {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || bgra.len() < w * h * 4 {
+        out.clear();
+        return;
+    }
+    let y_len = w * h;
+    let uv_len = w * (h / 2);
+    out.clear();
+    out.resize(y_len + uv_len, 0);
+
+    let luma = |r: i32, g: i32, b: i32| -> u8 {
+        (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(0, 255) as u8
+    };
+    for row in 0..h {
+        for col in 0..w {
+            let i = (row * w + col) * 4;
+            out[row * w + col] = luma(bgra[i + 2] as i32, bgra[i + 1] as i32, bgra[i] as i32);
+        }
+    }
+    // 色度按 2×2 块平均后取整（避免高频区域色度锯齿）
+    for row in (0..h - 1).step_by(2) {
+        for col in (0..w - 1).step_by(2) {
+            let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let i = ((row + dy) * w + (col + dx)) * 4;
+                    b += bgra[i] as i32;
+                    g += bgra[i + 1] as i32;
+                    r += bgra[i + 2] as i32;
+                }
+            }
+            let (r, g, b) = (r / 4, g / 4, b / 4);
+            let cb = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
+            let cr = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+            let off = y_len + (row / 2) * w + col;
+            out[off] = cb.clamp(0, 255) as u8;
+            out[off + 1] = cr.clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// NV12 → I420：仅做平面重排（色度解交织），不做任何颜色换算。
+/// openh264 只接受 I420，NV12 直出路径靠它把 GPU 的产物喂给软件编码器。
+pub fn nv12_to_i420(n: &Nv12Frame, out: &mut I420Frame) {
+    let (w, h) = (n.w as usize, n.h as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    out.fit(w, h);
+    let y_len = w * h;
+    let uv_len = w * (h / 2);
+    if n.data.len() < y_len + uv_len {
+        return;
+    }
+    out.y.copy_from_slice(&n.data[..y_len]);
+    let uv = &n.data[y_len..y_len + uv_len];
+    let cw = (w + 1) / 2;
+    let ch = (h + 1) / 2;
+    // NV12 的 UV 交错平面顺序与 I420 的 u/v 平面完全同序（行内都是 w 字节）
+    for k in 0..cw * ch {
+        let Some(pair) = uv.get(k * 2..k * 2 + 2) else {
+            break;
+        };
+        out.u[k] = pair[0];
+        out.v[k] = pair[1];
+    }
 }
 
 /// BGRA → I420（BT.601 full range）。尺寸已是编码尺寸（GPU 侧缩放过），只做颜色空间转换。
@@ -1654,4 +2020,191 @@ mod tests {
     }
 
     // ---------- FrameAssembler 测试已移至 crate::frame_assembler ----------
+
+    // ---------- A1：自适应积压窗口 ----------
+
+    #[test]
+    fn backlog_window_always_within_bounds() {
+        // 极端输入都不能越界（这是"延迟窗口"的硬约束）
+        for rtt in [0u32, 50, 120, 250, 1000, 10_000] {
+            for loss in [0u32, 30, 80, 500, 1000] {
+                for queued in [0.0f64, 50.0, 500.0] {
+                    let v = backlog_window_ms(rtt, loss, queued, 90);
+                    assert!(
+                        (BACKLOG_MS_MIN..=BACKLOG_MS_MAX).contains(&v),
+                        "rtt={rtt} loss={loss} queued={queued} → {v} 越界"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn backlog_window_widens_for_high_rtt() {
+        // 大 RTT（中继/跨境）需要更多在途缓冲，否则链路喂不满
+        let mut v = 90;
+        for _ in 0..10 {
+            v = backlog_window_ms(400, 0, 0.0, v);
+        }
+        assert_eq!(v, BACKLOG_MS_MAX);
+    }
+
+    #[test]
+    fn backlog_window_shrinks_when_lossy() {
+        // 3% 丢包时先排空队列（延迟优先）
+        let mut v = 120;
+        for _ in 0..10 {
+            v = backlog_window_ms(130, 35, 0.0, v);
+        }
+        assert!(v <= 90, "丢包时窗口应收窄，实际 {v}");
+    }
+
+    #[test]
+    fn backlog_window_moves_at_most_15ms_per_step() {
+        // 限速：避免丢包率抖动导致窗口来回弹
+        assert_eq!(backlog_window_ms(1000, 0, 0.0, 60), 75);
+        assert_eq!(backlog_window_ms(0, 500, 999.0, 150), 135);
+    }
+
+    #[test]
+    fn backlog_window_queued_feedback() {
+        // 已经积压超过目标 80%：再压一档
+        let wide = backlog_window_ms(60, 0, 0.0, 90);
+        let tight = backlog_window_ms(60, 0, 200.0, 90);
+        assert!(tight < wide, "积压高时应更激进：tight={tight} wide={wide}");
+    }
+
+    // ---------- A1：pacing 突发额度 ----------
+
+    #[test]
+    fn pacing_burst_is_small_but_nonzero() {
+        let normal = pacing_burst_bytes(2_000_000, false);
+        let key = pacing_burst_bytes(2_000_000, true);
+        // 2Mbps：普通帧 20ms ≈ 5KB，关键帧 80ms ≈ 20KB
+        assert!(normal >= 3.0 * crate::media::FRAG_BYTES as f64);
+        assert!(normal < 8_000.0, "普通帧突发额度过大: {normal}");
+        assert!(key > normal);
+        // 低码率下仍至少能一次发 3 个分片，否则 pacing 会把单帧拖成"卡"
+        assert!(pacing_burst_bytes(150_000, false) >= 3.0 * crate::media::FRAG_BYTES as f64);
+    }
+
+    // ---------- 发送队列收缩 ----------
+
+    #[test]
+    fn send_queue_keeps_newest_but_never_drops_keyframe() {
+        let mut q: VecDeque<Vec<u8>> = VecDeque::new();
+        push_frame(&mut q, vec![1, 0xAA]); // IDR
+        push_frame(&mut q, vec![0, 0xBB]); // P：关键帧优先，P 被丢
+        push_frame(&mut q, vec![0, 0xCC]);
+        assert_eq!(q.len(), MAX_SEND_QUEUE);
+        assert_eq!(q.front().map(|f| f[0]), Some(1), "关键帧不能被后来的 P 帧挤掉");
+        // 关键帧发走后，连续 P 帧只保留最新
+        q.pop_front();
+        push_frame(&mut q, vec![0, 0xDD]);
+        push_frame(&mut q, vec![0, 0xEE]);
+        assert_eq!(q.len(), MAX_SEND_QUEUE);
+        assert_eq!(q.back().map(|f| f[1]), Some(0xEE));
+    }
+
+    // ---------- C：NV12 直出 ----------
+
+    #[test]
+    fn bgra_to_nv12_uses_bt709_limited_range() {
+        // 纯黑 → Y=16（有限范围黑电平），纯白 → Y=235，中性灰 → 色度 128
+        let mut out = Vec::new();
+        bgra_to_nv12(2, 2, &[0u8; 16], &mut out);
+        assert_eq!(out.len(), 6);
+        assert!(out[..4].iter().all(|&y| y == 16), "黑电平应为 16: {:?}", &out[..4]);
+        assert_eq!(&out[4..], &[128, 128]);
+
+        bgra_to_nv12(2, 2, &[255u8; 16], &mut out);
+        assert!(
+            out[..4].iter().all(|&y| (y as i32 - 235).abs() <= 1),
+            "白电平应为 235: {:?}",
+            &out[..4]
+        );
+        // 常量的定点运算会有 ±1 的取整误差，这是允许的（解码侧同样如此）
+        assert!((out[4] as i32 - 128).abs() <= 1, "中性色 Cb 应为 128: {}", out[4]);
+        assert!((out[5] as i32 - 128).abs() <= 1, "中性色 Cr 应为 128: {}", out[5]);
+    }
+
+    #[test]
+    fn bgra_to_nv12_red_has_positive_cr_negative_cb() {
+        // BGRA 红：B=0 G=0 R=255
+        let mut bgra = Vec::new();
+        for _ in 0..4 {
+            bgra.extend_from_slice(&[0, 0, 255, 255]);
+        }
+        let mut out = Vec::new();
+        bgra_to_nv12(2, 2, &bgra, &mut out);
+        assert!(out[4] < 128, "红色 Cb 应小于 128: {}", out[4]);
+        assert!(out[5] > 128, "红色 Cr 应大于 128: {}", out[5]);
+    }
+
+    #[test]
+    fn bgra_to_nv12_ignores_short_input() {
+        let mut out = vec![1, 2, 3];
+        bgra_to_nv12(4, 4, &[0u8; 8], &mut out);
+        assert!(out.is_empty(), "长度不足时应清空而不是越界读");
+    }
+
+    #[test]
+    fn nv12_to_i420_rearranges_planes() {
+        // 4x2：Y 全 100（8 字节），UV 交错两个块 [U=10,V=20]、[U=30,V=40]
+        let n = Nv12Frame {
+            w: 4,
+            h: 2,
+            data: vec![100, 100, 100, 100, 100, 100, 100, 100, 10, 20, 30, 40],
+        };
+        let mut f = I420Frame::new(0, 0);
+        nv12_to_i420(&n, &mut f);
+        assert_eq!((f.width, f.height), (4, 2));
+        assert_eq!(f.y, vec![100u8; 8]);
+        assert_eq!(f.u, vec![10, 30]);
+        assert_eq!(f.v, vec![20, 40]);
+    }
+
+    #[test]
+    fn nv12_roundtrip_keeps_luma() {
+        // BGRA→NV12→I420 后 Y 平面必须与直接 BGRA→I420 的亮度一致量级
+        let mut bgra = Vec::new();
+        for i in 0..16u8 {
+            let v = i * 16;
+            bgra.extend_from_slice(&[v, v, v, 255]);
+        }
+        let mut nv12 = Vec::new();
+        bgra_to_nv12(4, 4, &bgra, &mut nv12);
+        let n = Nv12Frame {
+            w: 4,
+            h: 4,
+            data: nv12,
+        };
+        let mut f = I420Frame::new(0, 0);
+        nv12_to_i420(&n, &mut f);
+        assert_eq!(f.y.len(), 16);
+        // 单调性：越亮的像素 Y 越大
+        assert!(f.y.windows(2).all(|w| w[0] <= w[1]), "{:?}", f.y);
+    }
+
+    #[test]
+    fn fill_captured_switches_variant_without_mixing_buffers() {
+        // 池里是 I420，但采集格式变成 NV12：必须整体换变体，不能把 NV12 当 I420 用
+        let mut slot = CapturedFrame::I420(I420Frame::new(2, 2));
+        let nv12 = vec![16u8, 16, 16, 16, 128, 128];
+        fill_captured(&mut slot, PixelFormat::Nv12, 2, 2, &nv12);
+        match &slot {
+            CapturedFrame::Nv12(n) => {
+                assert_eq!((n.w, n.h), (2, 2));
+                assert_eq!(n.data, nv12);
+            }
+            _ => panic!("应切换为 NV12 变体"),
+        }
+        // 再切回 BGRA
+        let bgra = vec![255u8; 16];
+        fill_captured(&mut slot, PixelFormat::Bgra, 2, 2, &bgra);
+        match &slot {
+            CapturedFrame::I420(f) => assert!(f.y.iter().all(|&y| y == 255)),
+            _ => panic!("应切换为 I420 变体"),
+        }
+    }
 }

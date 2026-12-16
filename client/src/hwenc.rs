@@ -64,7 +64,7 @@ mod imp {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::core::{GUID, Interface};
 
-    use crate::video::{EncodedChunk, I420Frame, VideoEncoder};
+    use crate::video::{EncodedChunk, FrameView, VideoEncoder};
     use anyhow::{Context, Result, anyhow};
     use tracing::{debug, info, warn};
 
@@ -233,34 +233,56 @@ mod imp {
             }
         }
 
-        fn fill_nv12(&self, sample: &IMFSample, frame: &I420Frame) -> Result<()> {
-            use openh264::formats::YUVSource;
+        /// 把一帧填进 NV12 样本缓冲。
+        /// - I420 输入（BGRA 采集路径回退）：Y 直接拷，UV 解交织后交错写入；
+        /// - NV12 输入（GPU 直出）：紧凑布局与 MF 期望的 stride 一致，一次整块拷贝即可，
+        ///   省掉两遍全帧遍历（1080p 约 3.1MB×2/帧）。
+        fn fill_nv12(&self, sample: &IMFSample, frame: FrameView<'_>) -> Result<()> {
             let buffer = unsafe { sample.GetBufferByIndex(0) }?;
             let mut ptr: *mut u8 = std::ptr::null_mut();
             unsafe { buffer.Lock(&mut ptr, None, None) }?;
             let w = self.w as usize;
             let h = self.h as usize;
-            let (fw, fh) = frame.dimensions();
-            if fw != w || fh != h {
-                unsafe { buffer.Unlock() }?;
-                return Err(anyhow!("帧尺寸 {fw}x{fh} 与编码器 {w}x{h} 不一致"));
-            }
-            unsafe {
-                // Y 平面
-                std::ptr::copy_nonoverlapping(frame.y().as_ptr(), ptr, w * h);
-                // UV 交织平面（NV12）
-                let u = frame.u();
-                let v = frame.v();
-                let cw = (w + 1) / 2;
-                let ch = (h + 1) / 2;
-                let uv = ptr.add(w * h);
-                for i in 0..(cw * ch) {
-                    *uv.add(i * 2) = *u.get(i).unwrap_or(&128);
-                    *uv.add(i * 2 + 1) = *v.get(i).unwrap_or(&128);
+            let res = match frame {
+                FrameView::Nv12(n) => {
+                    let (fw, fh) = (n.w as usize, n.h as usize);
+                    if fw != w || fh != h {
+                        Err(anyhow!("帧尺寸 {fw}x{fh} 与编码器 {w}x{h} 不一致"))
+                    } else if n.data.len() < w * h + w * (h / 2) {
+                        Err(anyhow!("NV12 帧长度不足: {}", n.data.len()))
+                    } else {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(n.data.as_ptr(), ptr, w * h + w * (h / 2));
+                        }
+                        Ok(())
+                    }
                 }
-                buffer.Unlock()?;
-            }
-            Ok(())
+                FrameView::I420(frame) => {
+                    use openh264::formats::YUVSource;
+                    let (fw, fh) = frame.dimensions();
+                    if fw != w || fh != h {
+                        Err(anyhow!("帧尺寸 {fw}x{fh} 与编码器 {w}x{h} 不一致"))
+                    } else {
+                        unsafe {
+                            // Y 平面
+                            std::ptr::copy_nonoverlapping(frame.y().as_ptr(), ptr, w * h);
+                            // UV 交织平面（NV12）
+                            let u = frame.u();
+                            let v = frame.v();
+                            let cw = (w + 1) / 2;
+                            let ch = (h + 1) / 2;
+                            let uv = ptr.add(w * h);
+                            for i in 0..(cw * ch) {
+                                *uv.add(i * 2) = *u.get(i).unwrap_or(&128);
+                                *uv.add(i * 2 + 1) = *v.get(i).unwrap_or(&128);
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            };
+            unsafe { buffer.Unlock() }?;
+            res
         }
     }
 
@@ -286,7 +308,7 @@ mod imp {
     }
 
     impl VideoEncoder for MfH264Encoder {
-        fn encode(&mut self, frame: &I420Frame) -> Result<EncodedChunk> {
+        fn encode(&mut self, frame: FrameView<'_>) -> Result<EncodedChunk> {
             let sample = self.new_sample()?;
             self.fill_nv12(&sample, frame)?;
             let duration = (10_000_000i64 / self.fps as i64).max(1);
