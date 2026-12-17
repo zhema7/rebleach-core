@@ -1,17 +1,20 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  Rebleach Phase 2（feat/viewer-recorder @ 870c6ea）Windows 编译与真机联调验证脚本。
+  Rebleach Phase 2（integ/phase2 @ 2380ade，单仓库）Windows 编译与真机联调验证脚本。
 
 .DESCRIPTION
   只读验证：不修改仓库代码；所有产物写到 target\phase2-logs 与录制输出目录。
+  integ/phase2 起 server 与 client 在同一仓库：默认只用 -RepoRoot，
+  -ServerRepoRoot 仅在需要外部 server 检出时作为可选覆盖。
   阶段：
-    preflight  环境/仓库/服务端能力预检（rustup target、MSVC、SDK、ffprobe、提交号）
+    preflight  环境预检 + 单仓库契约一致性（server/web/viewer.html、/viewer 路由、
+               client/src/webviewer.rs、Incoming.viewer 两端一致、RBF1 常量）
     check      cargo check -p rebleach-client --features desktop --target x86_64-pc-windows-msvc
     test       cargo test --no-default-features --lib
                cargo test --no-default-features --test viewer_ws_mock
     build      cargo build --release -p rebleach-client --bin rebleach-recorder
-               （另建 rebleach-client.exe，供 e2e 当被控端用）
+               另建 rebleach-client.exe（e2e 被控端）与 rebleach-server.exe（单仓库服务端）
     e2e        启动/复用 server → 选被控端 → 建会话 → 签 record/view 票据
                → 打印并可选启动 recorder 与浏览器 viewer → 等回车
     audio      音频降级检查：RBLEACH_AUDIO_SOURCE=off/system/mic 各跑一遍，
@@ -23,23 +26,28 @@
 .NOTES
   1) 需 Windows 10/11 x64 + VS Build Tools（C++ 工作负载 + Windows SDK 10.0.26100+）。
      cargo check 也会编译 openh264-sys2 的 C++ 与各类 build script，必须有 link.exe。
-  2) 服务端必须来自 feat/web-viewer（984f87c）或已合并该分支的版本：
-     feat/viewer-recorder 的 server/src/main.rs 没有 session_tickets / prepare_viewer / RBF1 扇出。
+  2) integ/phase2 已把 feat/web-viewer 的 server 移植进同一仓库（server/web/viewer.html、
+     /viewer 路由、票据、RBF1 扇出、docs/Phase2-WebViewer-协议.md 均在此仓库内）。
   3) 服务端设备 ID 只接受纯数字（见 server 的 validate_device_id）。
   4) 票据一次性、TTL 30 秒：签完必须立刻启动 recorder / 打开 viewer，否则重新签。
   5) 浏览器 viewer 需要安全上下文：用 http://127.0.0.1:8088/viewer（localhost 视为安全），
      直接用 http://<局域网IP>/viewer 时页面会因 !isSecureContext 拒绝连接。
+  6) 采集管线互斥（2f6a66a 起）：已有 WebRTC 主控端时 viewer 会被明确拒绝，
+     主控端全部断开后自动恢复 RBF1 推流。
 
 .EXAMPLE
-  # 只做预检 + 编译 + 单测（Linux 上不可替代，必须 Windows）
+  # 单仓库默认用法：预检 + 编译 + 单测（Linux 上不可替代，必须 Windows）
   .\Phase2-Windows-Verify.ps1 -Stage preflight,check,test,build -RepoRoot D:\src\rebleach-core
 
 .EXAMPLE
-  # 真机联调：脚本启动服务端与被控端，签票并启动录制端
+  # 真机联调：脚本用同一仓库构建的 server/agent/recorder 跑全链路
   .\Phase2-Windows-Verify.ps1 -Stage e2e -RepoRoot D:\src\rebleach-core `
-      -ServerExe D:\src\rebleach-webviewer\target\release\rebleach-server.exe `
-      -ServerRepoRoot D:\src\rebleach-webviewer `
       -AgentId 200000001 -LaunchRecorder -OpenViewer
+
+.EXAMPLE
+  # 覆盖：用外部 server 检出（可选，仅特殊场景）
+  .\Phase2-Windows-Verify.ps1 -Stage e2e -RepoRoot D:\src\rebleach-core `
+      -ServerRepoRoot D:\src\rebleach-webviewer -ServerExe D:\src\rebleach-webviewer\target\release\rebleach-server.exe
 
 .EXAMPLE
   # 录完后校验产物（可在录制端按 Ctrl+C 收尾之后再跑）
@@ -53,11 +61,11 @@ param(
     # 仓库根（默认脚本所在仓库：<repo>\scripts\windows\..\..）
     [string]$RepoRoot = '',
     [string]$Target = 'x86_64-pc-windows-msvc',
-    [string]$ExpectedCommit = '870c6ea013f2f2f0378c5476c6ed1cee9342dc6e',
+    [string]$ExpectedCommit = '2380ade319c956cf36d70c7b35b999d0f09dc8ce',
     [string]$LogDir = '',
     [switch]$NoLocked,
 
-    # 服务端 / 联调
+    # 服务端 / 联调（integ/phase2 起 server 与 client 同仓库，只有需要覆盖时才传 -ServerRepoRoot）
     [string]$ServerAddr = 'http://127.0.0.1:8088',
     [string]$ServerExe = '',
     [string]$ServerRepoRoot = '',
@@ -238,6 +246,7 @@ if ([string]::IsNullOrWhiteSpace($LogDir)) { $LogDir = Join-Path $RepoRoot 'targ
 if ([string]::IsNullOrWhiteSpace($RecorderOut)) { $RecorderOut = Join-Path $RepoRoot 'recordings' }
 if ([string]::IsNullOrWhiteSpace($RecorderExe)) { $RecorderExe = Join-Path $RepoRoot 'target\release\rebleach-recorder.exe' }
 if ([string]::IsNullOrWhiteSpace($ControllerExe)) { $ControllerExe = Join-Path $RepoRoot 'target\release\rebleach-client.exe' }
+if ([string]::IsNullOrWhiteSpace($ServerExe)) { $ServerExe = Join-Path $RepoRoot 'target\release\rebleach-server.exe' }
 if ([string]::IsNullOrWhiteSpace($AgentExe)) { $AgentExe = $ControllerExe }
 if ([string]::IsNullOrWhiteSpace($AgentLog)) {
     if ($env:ProgramData) { $AgentLog = Join-Path $env:ProgramData 'Rebleach\rebleach.log' }
@@ -259,7 +268,7 @@ if ($Stage -contains 'all') {
 # 0. 预检
 # ============================================================
 function Stage-Preflight {
-    Write-Head '0/7 预检（环境 / 仓库 / 服务端能力）'
+    Write-Head '0/7 预检（环境 / 仓库 / 单仓库 viewer 契约）'
 
     Write-Info "仓库根: $RepoRoot"
     Write-Info "日志目录: $script:LogDir"
@@ -384,28 +393,125 @@ function Stage-Preflight {
         if (-not (Test-Path (Join-Path $RepoRoot $rel))) { $missing += $rel }
     }
     if ($missing.Count -eq 0) { Write-Ok 'RBF1 / webviewer / recorder 源文件齐全' }
-    else { Write-Bad ("缺少文件: " + ($missing -join ', ') + ' —— 当前检出不是 feat/viewer-recorder') }
+    else { Write-Bad ("缺少文件: " + ($missing -join ', ') + ' —— 当前检出不是 integ/phase2') }
 
-    # 服务端能力（本分支 server 不含票据；必须是 feat/web-viewer）
+    # 单仓库契约：server 与 client 必须同时具备 viewer 能力，且消息字段一致
+    $srvRoot = $RepoRoot
     if (-not [string]::IsNullOrWhiteSpace($ServerRepoRoot)) {
-        $srvMain = Join-Path $ServerRepoRoot 'server\src\main.rs'
-        if (Test-Path $srvMain) {
-            $hasTicket = Select-String -Path $srvMain -SimpleMatch -Pattern 'prepare_viewer' -Quiet
-            $hasViewer = Select-String -Path $srvMain -SimpleMatch -Pattern 'session_tickets' -Quiet
-            $srvHead = [string](& git -C $ServerRepoRoot rev-parse --short HEAD 2>$null)
-            if ($hasTicket -and $hasViewer) {
-                Write-Ok "服务端源码含票据/viewer 实现（$srvHead）"
-            }
-            else {
-                Write-Bad "服务端源码缺少 prepare_viewer/session_tickets（$srvHead）：需切换到 feat/web-viewer @ 984f87c 或已合并版本"
-            }
+        if (Test-Path $ServerRepoRoot) {
+            $srvRoot = (Resolve-Path $ServerRepoRoot).Path
+            Write-Info "使用 -ServerRepoRoot 覆盖服务端源码目录: $srvRoot"
         }
         else {
-            Write-Bad "未找到 $srvMain"
+            Write-Bad "-ServerRepoRoot 不存在: $ServerRepoRoot（回退到 -RepoRoot）"
         }
     }
     else {
-        Write-Note '未提供 -ServerRepoRoot：跳过服务端源码能力检查（e2e 阶段仍会探测 /viewer）'
+        Write-Note '未提供 -ServerRepoRoot：按单仓库（integ/phase2）检查 server/'
+    }
+    Test-ViewerContract -SrvRoot $srvRoot
+}
+
+# 单仓库契约检查：文件 / 路由 / 嵌入 / 两端消息字段 / RBF1 常量
+function Test-ViewerContract([string]$SrvRoot) {
+    $srvMain = Join-Path $SrvRoot 'server\src\main.rs'
+    $viewerHtml = Join-Path $SrvRoot 'server\web\viewer.html'
+    $doc = Join-Path $RepoRoot 'docs\Phase2-WebViewer-协议.md'
+    $webviewer = Join-Path $RepoRoot 'client\src\webviewer.rs'
+    $rbf1 = Join-Path $RepoRoot 'client\src\rbf1.rs'
+    $proto = Join-Path $RepoRoot 'client\src\protocol.rs'
+
+    foreach ($pair in @(
+            @{ Label = 'server/web/viewer.html'; Path = $viewerHtml },
+            @{ Label = 'client/src/webviewer.rs'; Path = $webviewer },
+            @{ Label = 'client/src/rbf1.rs'; Path = $rbf1 },
+            @{ Label = 'client/src/protocol.rs'; Path = $proto },
+            @{ Label = 'docs/Phase2-WebViewer-协议.md'; Path = $doc },
+            @{ Label = 'server/src/main.rs'; Path = $srvMain }
+        )) {
+        if (Test-Path $pair.Path) { Write-Ok "存在: $($pair.Label)" }
+        else { Write-Bad "缺少: $($pair.Label)（$($pair.Path)）" }
+    }
+    if (-not (Test-Path $srvMain) -or -not (Test-Path $proto) -or -not (Test-Path $rbf1)) { return }
+
+    $srvText = Get-Content $srvMain -Raw
+    $cliText = Get-Content $proto -Raw
+    $rbfText = Get-Content $rbf1 -Raw
+
+    # /viewer 路由 + 页面嵌入（include_str! 在 admin_page! 宏里展开）
+    if ($srvText -match '\.route\(\s*"/viewer"\s*,\s*get\(') {
+        Write-Ok 'server 已注册路由 /viewer'
+    }
+    else {
+        Write-Bad 'server 缺少 .route("/viewer", get(...))'
+    }
+    if ($srvText -match 'admin_page!\(\s*page_viewer\s*,\s*"\.\./web/viewer\.html"\s*\)') {
+        Write-Ok 'server/web/viewer.html 由 include_str! 编入二进制'
+    }
+    else {
+        Write-Bad 'server 未把 ../web/viewer.html 编入（admin_page!/include_str! 缺失）'
+    }
+
+    # 票据 / viewer 注册表 / RBF1 扇出
+    foreach ($pat in @('prepare_viewer', 'session_tickets', 'viewer_joined', 'MEDIA_HEADER_LEN: usize = 22')) {
+        if ($srvText.Contains($pat)) { Write-Ok "server 含契约标记: $pat" }
+        else { Write-Bad "server 缺少契约标记: $pat" }
+    }
+
+    # Incoming.viewer 两端一致：字段名 + bool 类型 + serde(default) + server 下发 true
+    $reField = [regex]'(?s)Incoming\s*\{(?:(?!\}).)*?viewer\s*:\s*bool'
+    $reDefault = [regex]'(?s)Incoming\s*\{(?:(?!\}).)*?#\[serde\(default\)\]\s*viewer\s*:\s*bool'
+    if ($reField.IsMatch($srvText) -and $reField.IsMatch($cliText)) {
+        Write-Ok 'Incoming.viewer: bool 两端字段一致'
+    }
+    else {
+        Write-Bad 'Incoming.viewer: bool 两端不一致（server/client protocol.rs）'
+    }
+    if ($reDefault.IsMatch($srvText) -and $reDefault.IsMatch($cliText)) {
+        Write-Ok 'Incoming.viewer 两端都带 #[serde(default)]（旧端兼容）'
+    }
+    else {
+        Write-Warn 'Incoming.viewer 的 #[serde(default)] 只在一端存在（旧端可能解析失败）'
+    }
+    if ($srvText -match 'viewer:\s*true') {
+        Write-Ok 'server 对票据 viewer 下发 viewer:true'
+    }
+    else {
+        Write-Bad 'server 未下发 viewer:true（被控端不会进入 RBF1 推流）'
+    }
+
+    # ViewerControl / ViewerPayload / ViewerLeft 两端都有
+    foreach ($name in @('ViewerControl', 'ViewerPayload', 'ViewerLeft')) {
+        if ($srvText.Contains($name) -and $cliText.Contains($name)) { Write-Ok "$name 两端都存在" }
+        else { Write-Bad "$name 只在一端存在" }
+    }
+
+    # RBF1 常量一致：22 字节头 / kind 0..=1 / 256KiB 单帧上限
+    if ($rbfText -match 'HEADER_LEN:\s*usize\s*=\s*22' -and $srvText -match 'MEDIA_HEADER_LEN:\s*usize\s*=\s*22') {
+        Write-Ok 'RBF1 头长 22 两端一致'
+    }
+    else {
+        Write-Bad 'RBF1 头长两端不一致'
+    }
+    if ($srvText -match 'bytes\[4\]\s*>\s*1' -and $rbfText -match 'KIND_AUDIO:\s*u8\s*=\s*1') {
+        Write-Ok 'RBF1 kind 取值 0/1 两端一致'
+    }
+    else {
+        Write-Warn '未确认 RBF1 kind 校验（server bytes[4] > 1 / client KIND_AUDIO=1）'
+    }
+    if ($srvText -match 'default_value_t\s*=\s*262_144' -and $rbfText -match 'DEFAULT_MAX_FRAME:\s*usize\s*=\s*256\s*\*\s*1024') {
+        Write-Ok '单帧上限 256KiB：client DEFAULT_MAX_FRAME 与 server --ws-max-frame 默认一致'
+    }
+    else {
+        Write-Warn '未确认 256KiB 单帧上限一致性'
+    }
+
+    # 上行白名单（viewer 不能注入输入）
+    if ($cliText -match '(?s)pub fn viewer_allows\(.*?RequestKeyframe' -and $webviewer -and (Test-Path $webviewer)) {
+        Write-Ok 'client viewer_allows 白名单存在（Hello/Ping/MediaFeedback/RequestKeyframe）'
+    }
+    else {
+        Write-Warn '未确认 viewer_allows 白名单'
     }
 }
 
@@ -481,6 +587,20 @@ function Stage-Build {
         Write-Warn "rebleach-client.exe 构建失败 exit=$code2（e2e 需改用已构建的 Tauri agent）"
     }
 
+    # 单仓库：服务端同仓构建（票据 / viewer / RBF1 扇出都在 server/src/main.rs）
+    $argsSrv = Get-CargoArgs @('build', '--release', '-p', 'rebleach-server')
+    $codeSrv = Invoke-Native -Exe 'cargo' -Arguments $argsSrv -LogName 'cargo-build-server.log'
+    if ($codeSrv -eq 0 -and (Test-Path $ServerExe)) {
+        $srvSize = (Get-Item $ServerExe).Length
+        Write-Ok "rebleach-server.exe 构建成功（$([math]::Round($srvSize / 1MB, 1)) MB，含 viewer/ticket）"
+    }
+    elseif ($codeSrv -eq 0) {
+        Write-Warn "cargo build 成功但未找到 $ServerExe"
+    }
+    else {
+        Write-Bad "cargo build -p rebleach-server 失败 exit=$codeSrv"
+    }
+
     if ($WithOpus) {
         $args3 = Get-CargoArgs @('build', '--release', '-p', 'rebleach-client', '--bin', 'rebleach-recorder', '--features', 'opus')
         $code3 = Invoke-Native -Exe 'cargo' -Arguments $args3 -LogName 'cargo-build-recorder-opus.log'
@@ -503,8 +623,8 @@ function Ensure-Server {
     catch { }
 
     if ([string]::IsNullOrWhiteSpace($ServerExe) -or -not (Test-Path $ServerExe)) {
-        Write-Bad "服务端未运行且未提供有效 -ServerExe：$ServerExe"
-        Write-Note 'feat/viewer-recorder 的 server 没有票据/viewer，必须用 feat/web-viewer @ 984f87c 的 rebleach-server'
+        Write-Bad "服务端未运行且未找到可执行文件：$ServerExe"
+        Write-Note '单仓库默认用 target\release\rebleach-server.exe；先跑 -Stage build，或用 -ServerExe 指定路径'
         return $false
     }
 
@@ -590,15 +710,17 @@ function Stage-E2E {
     Write-Head '4/7 真机联调：server / agent / 票据 / recorder / 浏览器'
 
     if (-not (Ensure-Server)) { return }
+    if ($DryRun) { Write-Info 'DryRun：e2e 需要真实 server/agent，跳过 HTTP 与票据调用'; return }
 
-    # 服务端能力探测：/viewer 必须存在
+    # 单仓库契约探测：/viewer 页面必须存在（server/web/viewer.html 由 include_str! 编入）
     try {
         $v = Invoke-WebRequest -Uri ($ServerAddr.TrimEnd('/') + '/viewer') -UseBasicParsing -TimeoutSec 5
-        if ($v.StatusCode -eq 200) { Write-Ok '/viewer 页面可访问（服务端支持 Web 只读端）' }
+        if ($v.StatusCode -eq 200) { Write-Ok '/viewer 页面可访问（单仓库 server 已包含 viewer）' }
     }
     catch {
-        Write-Bad '/viewer 不可访问：服务端不是 feat/web-viewer 版本'
+        Write-Bad '/viewer 不可访问：当前 server 不是 integ/phase2（缺 viewer 路由/页面）'
     }
+    Write-Note '采集管线互斥：若有 WebRTC 主控端在线，viewer 会被拒绝并在页面显示“主控端已接入”；断开主控端后自动恢复'
 
     $dev = Get-AgentDeviceId
     if (-not $dev) { return }
