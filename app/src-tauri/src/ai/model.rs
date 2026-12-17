@@ -63,6 +63,10 @@ impl ModelRunner {
             router: super::target::TargetRouter::default(),
             grant: None,
             approval: super::ApprovalMode::Runtime,
+            handles: std::sync::Arc::new(super::handles::HandleIssuer::new()),
+            leases: std::sync::Arc::new(super::lease::LeaseManager::default()),
+            target_slot: None,
+            client_id: "builtin-agent".into(),
         };
 
         let mut messages = vec![

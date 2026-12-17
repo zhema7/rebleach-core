@@ -254,20 +254,42 @@ pub enum ResolvedTarget {
 }
 
 /// 目标路由：持有 L2 Seat 与 L1 窗口工厂，二者都没有时对应目标明确失败。
+///
+/// 注入 `LeaseManager` 后，Seat 目标必须先持有租约；这保证多智能体竞争时
+/// 只有一个能真正操作后台桌面。
 #[derive(Clone, Default)]
 pub struct TargetRouter {
     seat: Option<Arc<dyn SeatSession>>,
     window: Option<Arc<dyn WindowOpener>>,
+    leases: Option<Arc<super::lease::LeaseManager>>,
 }
 
 impl TargetRouter {
     pub fn new(seat: Option<Arc<dyn SeatSession>>) -> Self {
-        Self { seat, window: None }
+        Self {
+            seat,
+            window: None,
+            leases: None,
+        }
     }
 
     pub fn with_window_opener(mut self, opener: Arc<dyn WindowOpener>) -> Self {
         self.window = Some(opener);
         self
+    }
+
+    pub fn with_leases(mut self, leases: Arc<super::lease::LeaseManager>) -> Self {
+        self.leases = Some(leases);
+        self
+    }
+
+    pub fn leases(&self) -> Option<&Arc<super::lease::LeaseManager>> {
+        self.leases.as_ref()
+    }
+
+    /// 当前注入的 Seat id（未接线时为 None），供句柄签发使用。
+    pub fn seat_id(&self) -> Option<String> {
+        self.seat.as_ref().map(|seat| seat.id().to_string())
     }
 
     /// 注入的 L2 Seat（`rb_seat_*` 使用）。
@@ -295,6 +317,15 @@ impl TargetRouter {
     }
 
     pub fn resolve(&self, target: &ExecutionTarget) -> Result<ResolvedTarget, String> {
+        self.resolve_for(target, "")
+    }
+
+    /// 带 owner 的解析：注入租约管理器且 `owner` 非空时，Seat 目标必须持有租约。
+    pub fn resolve_for(
+        &self,
+        target: &ExecutionTarget,
+        owner: &str,
+    ) -> Result<ResolvedTarget, String> {
         match target {
             ExecutionTarget::Foreground => Ok(ResolvedTarget::Foreground),
             ExecutionTarget::Window(w) => Ok(ResolvedTarget::Window(self.window_session(w)?)),
@@ -302,12 +333,19 @@ impl TargetRouter {
                 let seat = self.seat.clone().ok_or_else(|| {
                     format!("后台执行面 {} 尚未接线（L2 SeatSession 未注入）", s.id)
                 })?;
-                if seat.id() != s.id {
+                if !s.id.is_empty() && seat.id() != s.id.as_str() {
                     return Err(format!(
                         "请求的 Seat {} 与当前注入的 Seat {} 不一致",
                         s.id,
                         seat.id()
                     ));
+                }
+                if !owner.is_empty()
+                    && let Some(leases) = &self.leases
+                {
+                    leases
+                        .validate(seat.id(), owner, None)
+                        .map_err(|err| format!("Seat 租约校验失败: {err}"))?;
                 }
                 Ok(ResolvedTarget::Seat(seat))
             }
@@ -453,6 +491,52 @@ mod tests {
         {
             ResolvedTarget::Window(_) => {}
             _ => panic!("应解析为 Window"),
+        }
+    }
+
+    #[test]
+    fn seat_requires_lease_when_manager_present() {
+        let leases = Arc::new(super::super::lease::LeaseManager::default());
+        let seat: Arc<dyn SeatSession> = Arc::new(UnavailableSeat::new(
+            "seat-a",
+            SeatKind::ChildSession,
+            "stub",
+        ));
+        let router = TargetRouter::new(Some(seat)).with_leases(leases.clone());
+        let target = ExecutionTarget::Seat(SeatTarget {
+            id: "seat-a".into(),
+        });
+
+        let err = router.resolve_for(&target, "agent-a").err().unwrap();
+        assert!(err.contains("租约"), "{err}");
+
+        leases
+            .try_acquire(&super::super::lease::LeaseRequest::new(
+                "seat-a", "agent-a", "task-a",
+            ))
+            .unwrap();
+        assert!(router.resolve_for(&target, "agent-a").is_ok());
+        // 别人持有租约时，非持有者被拒。
+        assert!(router.resolve_for(&target, "agent-b").is_err());
+        // 内部无 owner 调用不走租约（UI/审计读取）。
+        assert!(router.resolve(&target).is_ok());
+        assert_eq!(router.seat_id().as_deref(), Some("seat-a"));
+    }
+
+    #[test]
+    fn empty_seat_id_means_current_seat() {
+        let seat: Arc<dyn SeatSession> = Arc::new(UnavailableSeat::new(
+            "seat-a",
+            SeatKind::ChildSession,
+            "stub",
+        ));
+        let router = TargetRouter::new(Some(seat));
+        match router
+            .resolve(&ExecutionTarget::Seat(SeatTarget { id: String::new() }))
+            .unwrap()
+        {
+            ResolvedTarget::Seat(s) => assert_eq!(s.id(), "seat-a"),
+            _ => panic!("应解析为当前 Seat"),
         }
     }
 }

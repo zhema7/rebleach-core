@@ -4,17 +4,22 @@
 pub mod audit;
 pub mod bridge;
 pub mod grant;
+pub mod handles;
+pub mod lease;
 pub mod mcp;
 pub mod model;
 pub mod platform;
 pub mod policy;
 pub mod target;
 pub mod tools;
+pub mod uia;
 pub mod vision;
 #[cfg(windows)]
 pub mod windows_l1;
 #[cfg(windows)]
 pub mod windows_l2;
+#[cfg(windows)]
+pub mod windows_uia;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -366,11 +371,54 @@ pub struct ToolContext {
     /// 任务级授权；None 表示走旧行为，仅用于兼容，不是推荐路径。
     pub grant: Option<Arc<grant::TaskGrant>>,
     pub approval: ApprovalMode,
+    /// 目标/元素句柄签发器；MCP 与本地 UI 共用同一实例。
+    pub handles: Arc<handles::HandleIssuer>,
+    /// Seat 租约；多智能体竞争时排队。
+    pub leases: Arc<lease::LeaseManager>,
+    /// 可写回的目标槽；`rb_target_select` 用它改变后续调用的默认目标。
+    pub target_slot: Option<Arc<Mutex<target::ExecutionTarget>>>,
+    /// 当前调用方标识，作为句柄归属与租约 owner。
+    pub client_id: String,
 }
 
 impl ToolContext {
     pub fn device_id(&self) -> String {
         self.session.peer_id().unwrap_or_else(|| "unknown".into())
+    }
+
+    /// 句柄解析出的目标可以替换本次调用的执行面，其余上下文保持不变。
+    pub fn with_target(&self, target: target::ExecutionTarget) -> Self {
+        Self {
+            session: self.session.clone(),
+            runtime: self.runtime.clone(),
+            task: self.task.clone(),
+            external_task_id: self.external_task_id.clone(),
+            settings: self.settings.clone(),
+            shots_dir: self.shots_dir.clone(),
+            target,
+            router: self.router.clone(),
+            grant: self.grant.clone(),
+            approval: self.approval.clone(),
+            handles: self.handles.clone(),
+            leases: self.leases.clone(),
+            target_slot: self.target_slot.clone(),
+            client_id: self.client_id.clone(),
+        }
+    }
+
+    /// 句柄/租约产生的事件写入审计链；工具调用结束时统一 flush。
+    pub fn flush_side_effects(&self) {
+        let task_id = self
+            .external_task_id
+            .clone()
+            .or_else(|| self.task.as_ref().map(|t| t.id.clone()))
+            .unwrap_or_else(|| "mcp-external".into());
+        for event in self.handles.drain_audit() {
+            self.runtime.push_event(&task_id, "handle", event);
+        }
+        for event in self.leases.drain_events() {
+            self.runtime.push_event(&task_id, "lease", event);
+        }
     }
 
     pub async fn approve(
@@ -500,6 +548,57 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// 句柄里的目标描述 → 执行面目标。工具层与本地桥共用，避免两处漂移。
+pub fn target_from_handle_meta(
+    claims: &handles::HandleClaims,
+) -> Result<target::ExecutionTarget, String> {
+    use handles::HandleKind;
+    use target::{ExecutionTarget, SeatTarget, WindowTarget};
+    let meta = &claims.meta;
+    match claims.kind {
+        HandleKind::Target => {
+            let surface = meta
+                .get("surface")
+                .and_then(Value::as_str)
+                .unwrap_or("window");
+            match surface {
+                "foreground" => Ok(ExecutionTarget::Foreground),
+                "seat" => {
+                    let id = meta
+                        .get("seat_id")
+                        .and_then(Value::as_str)
+                        .ok_or("Seat 句柄缺少 seat_id")?;
+                    Ok(ExecutionTarget::Seat(SeatTarget { id: id.into() }))
+                }
+                _ => {
+                    let hwnd = meta
+                        .get("hwnd")
+                        .and_then(Value::as_u64)
+                        .ok_or("窗口句柄缺少 hwnd")?;
+                    Ok(ExecutionTarget::Window(WindowTarget {
+                        hwnd,
+                        pid: meta.get("pid").and_then(Value::as_u64).map(|v| v as u32),
+                        title: meta
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    }))
+                }
+            }
+        }
+        HandleKind::Seat => {
+            let id = meta
+                .get("seat_id")
+                .and_then(Value::as_str)
+                .ok_or("Seat 句柄缺少 seat_id")?;
+            Ok(ExecutionTarget::Seat(SeatTarget { id: id.into() }))
+        }
+        HandleKind::Element => {
+            Err("元素句柄不能作为执行目标；请用 rb_ui_invoke / rb_ui_set_value".into())
+        }
+    }
 }
 
 pub fn redacted_args(tool: &str, args: Value) -> Value {

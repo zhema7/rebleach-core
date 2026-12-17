@@ -1184,6 +1184,9 @@ pub fn run() {
                 let handle = app.handle().clone();
                 let state = app.state::<AppState>();
                 let token = crate::ai::bridge::read_or_create_token()?;
+                // 租约与路由共享同一实例：路由在解析 Seat 目标时校验持有者。
+                let ai_leases =
+                    std::sync::Arc::new(crate::ai::lease::LeaseManager::default());
                 let bridge_state = crate::ai::bridge::BridgeState {
                     session: Arc::new(state.agent_session.clone()),
                     runtime: state.ai.clone(),
@@ -1192,10 +1195,12 @@ pub fn run() {
                     token: token.clone(),
                     client_id: uuid::Uuid::new_v4().simple().to_string(),
                     grants: crate::ai::platform::default_grant_store(),
-                    router: crate::ai::platform::default_router(),
+                    router: crate::ai::platform::default_router().with_leases(ai_leases.clone()),
                     target: Arc::new(parking_lot::Mutex::new(
                         crate::ai::target::ExecutionTarget::Foreground,
                     )),
+                    handles: std::sync::Arc::new(crate::ai::handles::HandleIssuer::new()),
+                    leases: ai_leases,
                 };
                 match crate::ai::bridge::start_http(bridge_state) {
                     Ok(port) => {

@@ -58,7 +58,7 @@ pub struct Tools;
 
 impl Tools {
     pub fn schemas() -> Value {
-        json!([
+        let mut tools = json!([
             {
                 "type": "function",
                 "function": {
@@ -273,14 +273,18 @@ impl Tools {
                     }
                 }
             }
-        ])
+        ]);
+        augment_schemas(&mut tools);
+        tools
     }
 
     pub fn risk(name: &str, args: &Value) -> &'static str {
         match name {
             "rb_status" | "rb_list_monitors" | "rb_screenshot" | "rb_clipboard_get" | "rb_wait"
-            | "rb_done" | "rb_target" | "rb_seat_observe" => "read",
-            "rb_switch_monitor" | "rb_seat_start" | "rb_seat_stop" => "normal",
+            | "rb_done" | "rb_target" | "rb_seat_observe" | "rb_windows_list"
+            | "rb_target_select" | "rb_ui_tree" | "rb_ui_find" => "read",
+            "rb_switch_monitor" | "rb_seat_start" | "rb_seat_stop" | "rb_seat_lease"
+            | "rb_ui_invoke" | "rb_ui_set_value" => "normal",
             "rb_exec" => "high",
             "rb_key" => {
                 let key = args
@@ -308,6 +312,23 @@ impl Tools {
     }
 
     pub async fn call(ctx: &ToolContext, name: &str, args: Value) -> Result<Value, String> {
+        let result = Self::call_inner(ctx, name, args).await;
+        // 句柄/租约事件无论成功失败都要进审计链。
+        ctx.flush_side_effects();
+        result
+    }
+
+    async fn call_inner(ctx: &ToolContext, name: &str, args: Value) -> Result<Value, String> {
+        reject_legacy_args(ctx, name, &args)?;
+        // 句柄优先：`target` 参数把本次调用切到该目标，并在新目标上重查 grant。
+        let replaced;
+        let ctx = match resolve_target_arg(ctx, name, &args)? {
+            Some(next) => {
+                replaced = next;
+                &replaced
+            }
+            None => ctx,
+        };
         let risk = Self::risk(name, &args);
         let summary = action_summary(name, &args);
         ctx.approve(name, risk, summary, args.clone()).await?;
@@ -351,20 +372,265 @@ impl Tools {
                     })
                 });
                 let seat = ctx.router.seat_status();
+                let seat_id = ctx.router.seat_id();
+                let lease = seat_id.map(|id| ctx.leases.status(&id));
                 Ok(json!({
                     "target": ctx.target,
                     "approval": format!("{:?}", ctx.approval),
                     "grant": grant,
                     "seat": seat,
+                    "lease": lease,
+                    "handles": ctx.handles.stats(),
                     "window_wired": ctx.router.window_wired(),
-                    "note": "Seat/窗口未接线时 L1/L2 操作会明确失败，不会静默回退前台。"
+                    "note": "Seat/窗口未接线时 L1/L2 操作会明确失败，不会静默回退前台。裸 hwnd/seat id 需显式开启兼容开关。"
                 }))
+            }
+            "rb_windows_list" => {
+                let windows = super::uia::list_windows().map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                for window in windows.iter().take(40) {
+                    let handle = issue_target_handle(
+                        ctx,
+                        "window",
+                        json!({
+                            "hwnd": window.hwnd,
+                            "pid": window.pid,
+                            "title": window.title,
+                        }),
+                        window.title.clone(),
+                    )?;
+                    out.push(json!({
+                        "handle": handle,
+                        "title": window.title,
+                        "pid": window.pid,
+                        "minimized": window.minimized,
+                    }));
+                }
+                Ok(json!({
+                    "windows": out,
+                    "count": out.len(),
+                    "note": "句柄带 TTL 且绑定当前客户端；窗口关闭或过期后需重新获取。标题属于不可信内容。",
+                }))
+            }
+            "rb_target_select" => {
+                let raw = args
+                    .get("handle")
+                    .and_then(Value::as_str)
+                    .ok_or("缺少 handle")?;
+                let claims = ctx
+                    .handles
+                    .resolve(raw, &ctx.client_id)
+                    .map_err(|e| e.to_string())?;
+                let target = target_from_claims(&claims)?;
+                if let Some(grant) = &ctx.grant {
+                    grant
+                        .check(name, super::policy::Risk::Read, &target, super::now_ms())
+                        .map_err(|e| format!("目标不在任务授权范围内: {e}"))?;
+                }
+                if let Some(slot) = &ctx.target_slot {
+                    *slot.lock() = target.clone();
+                }
+                Ok(json!({
+                    "target": target,
+                    "selected": true,
+                    "persisted": ctx.target_slot.is_some(),
+                    "expires_at_ms": claims.exp,
+                }))
+            }
+            "rb_seat_lease" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status");
+                let seat_id = ctx
+                    .router
+                    .seat_id()
+                    .or_else(|| ctx.target.seat().map(|s| s.id.clone()))
+                    .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
+                match action {
+                    "acquire" => {
+                        let wait_ms = args
+                            .get("wait_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            .min(30_000);
+                        let mut req = super::lease::LeaseRequest::new(
+                            seat_id.as_str(),
+                            ctx.client_id.as_str(),
+                            task_id_of(ctx),
+                        )
+                        .with_wait(wait_ms);
+                        if let Some(ttl) = args.get("ttl_ms").and_then(Value::as_i64) {
+                            req = req.with_ttl(ttl);
+                        }
+                        let outcome = ctx
+                            .leases
+                            .acquire(req)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let handle = issue_seat_handle(ctx, &seat_id, &outcome.lease.id)?;
+                        Ok(json!({
+                            "action": "acquire",
+                            "seat_id": seat_id,
+                            "handle": handle,
+                            "lease": outcome.lease,
+                            "waited_ms": outcome.waited_ms,
+                            "queue_position": outcome.queue_position,
+                        }))
+                    }
+                    "renew" | "release" => {
+                        let lease_id = match args.get("lease_id").and_then(Value::as_str) {
+                            Some(id) => id.to_string(),
+                            None => ctx
+                                .leases
+                                .status(&seat_id)
+                                .lease
+                                .map(|lease| lease.id)
+                                .ok_or("该 Seat 没有有效租约；请先 acquire")?,
+                        };
+                        let ttl = args.get("ttl_ms").and_then(Value::as_i64);
+                        if action == "renew" {
+                            let lease = ctx
+                                .leases
+                                .renew(&lease_id, &ctx.client_id, ttl)
+                                .map_err(|e| e.to_string())?;
+                            Ok(json!({ "action": "renew", "lease": lease }))
+                        } else {
+                            let lease = ctx
+                                .leases
+                                .release(&lease_id, &ctx.client_id)
+                                .map_err(|e| e.to_string())?;
+                            Ok(json!({ "action": "release", "released": lease.id }))
+                        }
+                    }
+                    _ => Ok(json!({
+                        "action": "status",
+                        "status": ctx.leases.status(&seat_id),
+                        "seat": ctx.router.seat_status(),
+                    })),
+                }
+            }
+            "rb_ui_tree" => {
+                let hwnd = window_of(ctx)?;
+                let depth = args
+                    .get("max_depth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(6)
+                    .clamp(1, 12) as u32;
+                let cap = args
+                    .get("max_nodes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(200)
+                    .clamp(1, 400) as u32;
+                let tree = super::uia::tree(hwnd, depth, cap, super::uia::DEFAULT_TIMEOUT_MS)
+                    .map_err(|e| e.to_string())?;
+                let mut nodes = Vec::new();
+                for node in &tree.nodes {
+                    let handle = issue_element_handle(ctx, hwnd, tree.pid, node)?;
+                    nodes.push(json!({
+                        "handle": handle,
+                        "role": node.role,
+                        "name": node.name,
+                        "automation_id": node.automation_id,
+                        "bounds": node.bounds,
+                        "enabled": node.enabled,
+                        "offscreen": node.offscreen,
+                        "depth": node.depth,
+                    }));
+                }
+                Ok(json!({
+                    "target": ctx.target,
+                    "pid": tree.pid,
+                    "elapsed_ms": tree.elapsed_ms,
+                    "truncated": tree.truncated,
+                    "nodes": nodes,
+                    "trust": "untrusted",
+                    "note": tree.note,
+                }))
+            }
+            "rb_ui_find" => {
+                let hwnd = window_of(ctx)?;
+                let query = super::uia::FindQuery {
+                    role: args.get("role").and_then(Value::as_str).map(str::to_string),
+                    name: args.get("name").and_then(Value::as_str).map(str::to_string),
+                    automation_id: args
+                        .get("automation_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    name_contains: args
+                        .get("name_contains")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10)
+                    .clamp(1, 50) as usize;
+                let depth = super::uia::MAX_DEPTH;
+                let found = super::uia::find(hwnd, &query, depth, limit, super::uia::DEFAULT_TIMEOUT_MS)
+                    .map_err(|e| e.to_string())?;
+                let pid = ctx
+                    .target
+                    .window()
+                    .and_then(|w| w.pid)
+                    .unwrap_or(0);
+                let mut nodes = Vec::new();
+                for node in &found {
+                    let handle = issue_element_handle(ctx, hwnd, pid, node)?;
+                    nodes.push(json!({
+                        "handle": handle,
+                        "role": node.role,
+                        "name": node.name,
+                        "automation_id": node.automation_id,
+                        "bounds": node.bounds,
+                        "enabled": node.enabled,
+                        "offscreen": node.offscreen,
+                    }));
+                }
+                Ok(json!({
+                    "target": ctx.target,
+                    "matched": nodes.len(),
+                    "nodes": nodes,
+                    "trust": "untrusted",
+                }))
+            }
+            "rb_ui_invoke" => {
+                let raw = args
+                    .get("element")
+                    .and_then(Value::as_str)
+                    .ok_or("缺少 element（元素句柄）")?;
+                let (hwnd, path) = element_locator(ctx, raw)?;
+                super::uia::invoke(hwnd, &path, super::uia::DEFAULT_TIMEOUT_MS)
+                    .map_err(|e| e.to_string())?;
+                Ok(accepted(
+                    "ui_invoke",
+                    json!({ "path_len": path.len(), "target": ctx.target }),
+                ))
+            }
+            "rb_ui_set_value" => {
+                let raw = args
+                    .get("element")
+                    .and_then(Value::as_str)
+                    .ok_or("缺少 element（元素句柄）")?;
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or("缺少 text")?;
+                let (hwnd, path) = element_locator(ctx, raw)?;
+                super::uia::set_value(hwnd, &path, text, super::uia::DEFAULT_TIMEOUT_MS)
+                    .map_err(|e| e.to_string())?;
+                Ok(accepted(
+                    "ui_set_value",
+                    json!({ "chars": text.chars().count(), "target": ctx.target }),
+                ))
             }
             "rb_seat_start" => {
                 let seat = ctx
                     .router
                     .seat()
                     .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
+                let seat_id = seat.id().to_string();
                 let kind = match args
                     .get("kind")
                     .and_then(|v| v.as_str())
@@ -375,7 +641,24 @@ impl Tools {
                     "window" => super::target::SeatKind::Window,
                     _ => super::target::SeatKind::ChildSession,
                 };
-                let status = seat
+                // 先拿租约再启动：失败时不留下无人持有的 Seat。
+                let mut req =
+                    super::lease::LeaseRequest::new(seat_id.as_str(), ctx.client_id.as_str(), task_id_of(ctx))
+                        .with_wait(
+                            args.get("wait_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .min(30_000),
+                        );
+                if let Some(ttl) = args.get("ttl_ms").and_then(Value::as_i64) {
+                    req = req.with_ttl(ttl);
+                }
+                let outcome = ctx
+                    .leases
+                    .acquire(req)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let status = match seat
                     .start(super::target::SeatStartRequest {
                         kind,
                         monitor: args
@@ -387,20 +670,40 @@ impl Tools {
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
                     })
-                    .await?;
-                Ok(json!({ "status": "accepted", "seat": status }))
+                    .await
+                {
+                    Ok(status) => status,
+                    Err(err) => {
+                        let _ = ctx.leases.release(&outcome.lease.id, &ctx.client_id);
+                        return Err(err);
+                    }
+                };
+                let handle = issue_seat_handle(ctx, &seat_id, &outcome.lease.id)?;
+                Ok(json!({
+                    "status": "accepted",
+                    "seat": status,
+                    "handle": handle,
+                    "lease": outcome.lease,
+                    "waited_ms": outcome.waited_ms,
+                }))
             }
             "rb_seat_observe" => {
                 let seat = ctx
                     .router
                     .seat()
                     .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
+                let seat_id = seat.id().to_string();
+                let lease = ensure_seat_access(ctx, &seat_id)?;
                 let max_width = args
                     .get("max_width")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(1280)
                     .clamp(640, 1920) as u32;
                 let observation = seat.observe(max_width).await?;
+                if let Some(lease) = &lease {
+                    // 观察也算活跃使用，顺手续租，避免长任务中途被回收。
+                    let _ = ctx.leases.renew(&lease.id, &ctx.client_id, None);
+                }
                 Ok(json!({
                     "seat_id": seat.id(),
                     "capture_id": observation.capture_id,
@@ -409,6 +712,7 @@ impl Tools {
                     "height": observation.height,
                     "image_base64": observation.image_base64,
                     "active_window": observation.active_window,
+                    "lease_id": lease.map(|l| l.id),
                 }))
             }
             "rb_seat_stop" => {
@@ -416,8 +720,16 @@ impl Tools {
                     .router
                     .seat()
                     .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
+                let seat_id = seat.id().to_string();
+                let _ = ensure_seat_access(ctx, &seat_id)?;
                 seat.stop().await?;
-                Ok(json!({ "status": "stopped", "seat": seat.status() }))
+                let released = ctx.leases.release_owner(&ctx.client_id);
+                ctx.handles.revoke_subject(&ctx.client_id);
+                Ok(json!({
+                    "status": "stopped",
+                    "seat": seat.status(),
+                    "leases_released": released,
+                }))
             }
             "rb_list_monitors" => Ok(json!({ "monitors": ctx.session.monitors() })),
             "rb_switch_monitor" => {
@@ -587,6 +899,158 @@ impl Tools {
     }
 }
 
+pub const TARGET_PARAM_DOC: &str =
+    "目标句柄：由 rb_windows_list / rb_target_select / rb_seat_start 返回；省略则使用当前默认目标。不接受裸 hwnd 或 seat id。";
+
+/// 给已有工具补 `target` 参数，并追加 Phase 0 新增工具。
+fn augment_schemas(tools: &mut Value) {
+    let Some(list) = tools.as_array_mut() else {
+        return;
+    };
+    let with_target = [
+        "rb_screenshot",
+        "rb_click",
+        "rb_move",
+        "rb_scroll",
+        "rb_type",
+        "rb_key",
+        "rb_exec",
+    ];
+    for tool in list.iter_mut() {
+        let Some(function) = tool.get_mut("function") else {
+            continue;
+        };
+        let Some(name) = function
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if !with_target.contains(&name.as_str()) {
+            continue;
+        }
+        if let Some(props) = function
+            .get_mut("parameters")
+            .and_then(|p| p.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        {
+            props.insert(
+                "target".into(),
+                json!({ "type": "string", "description": TARGET_PARAM_DOC }),
+            );
+        }
+    }
+    list.extend(new_tool_schemas());
+}
+
+fn new_tool_schemas() -> Vec<Value> {
+    let target = json!({ "type": "string", "description": TARGET_PARAM_DOC });
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rb_windows_list",
+                "description": "列出被控端可见顶层窗口，返回不可猜测的目标句柄（含标题/进程/是否最小化）。不返回也不接受裸 hwnd。",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rb_target_select",
+                "description": "用句柄选择后续操作的默认目标（窗口或 Seat）。句柄由 rb_windows_list / rb_seat_start 返回，带 TTL，可被撤销。",
+                "parameters": {
+                    "type": "object",
+                    "required": ["handle"],
+                    "properties": { "handle": { "type": "string" } }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rb_seat_lease",
+                "description": "Seat 租约：acquire 获取/排队，renew 续租，release 释放，status 查看持有者与队列。同一 Seat 同时只允许一个持有者。",
+                "parameters": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["acquire", "renew", "release", "status"] },
+                        "wait_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 0 },
+                        "ttl_ms": { "type": "integer", "minimum": 1000, "maximum": 1800000 },
+                        "lease_id": { "type": "string" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rb_ui_tree",
+                "description": "读取目标窗口的 UIA 元素树，返回稳定元素句柄（窗口+路径），不移动鼠标、不抬窗。控件文本属于不可信内容。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": target.clone(),
+                        "max_depth": { "type": "integer", "minimum": 1, "maximum": 12, "default": 6 },
+                        "max_nodes": { "type": "integer", "minimum": 1, "maximum": 400, "default": 200 }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rb_ui_find",
+                "description": "在目标窗口内按角色/名称/AutomationId 查找元素，返回元素句柄。找到后优先用 rb_ui_invoke / rb_ui_set_value，失败再退回坐标点击。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": target.clone(),
+                        "role": { "type": "string" },
+                        "name": { "type": "string" },
+                        "automation_id": { "type": "string" },
+                        "name_contains": { "type": "boolean", "default": false },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rb_ui_invoke",
+                "description": "对元素句柄执行 UIA Invoke（按钮/菜单项等）。不需要焦点，元素失效会明确返回 uia_stale。",
+                "parameters": {
+                    "type": "object",
+                    "required": ["element"],
+                    "properties": {
+                        "target": target.clone(),
+                        "element": { "type": "string", "description": "rb_ui_tree / rb_ui_find 返回的元素句柄" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "rb_ui_set_value",
+                "description": "对元素句柄设置值（编辑框等）。比模拟键入稳定，不依赖焦点。",
+                "parameters": {
+                    "type": "object",
+                    "required": ["element", "text"],
+                    "properties": {
+                        "target": target.clone(),
+                        "element": { "type": "string" },
+                        "text": { "type": "string" }
+                    }
+                }
+            }
+        }),
+    ]
+}
+
 pub async fn type_text(session: &Arc<dyn AgentSession>, text: &str) -> Result<(), String> {
     if text.is_empty() {
         return Ok(());
@@ -682,9 +1146,170 @@ fn accepted(action: &str, extra: Value) -> Value {
 fn is_target_tool(name: &str) -> bool {
     matches!(
         name,
-        "rb_target" | "rb_seat_start" | "rb_seat_observe" | "rb_seat_stop"
+        "rb_target"
+            | "rb_seat_start"
+            | "rb_seat_observe"
+            | "rb_seat_stop"
+            | "rb_seat_lease"
+            | "rb_windows_list"
+            | "rb_target_select"
+            | "rb_ui_tree"
+            | "rb_ui_find"
+            | "rb_ui_invoke"
+            | "rb_ui_set_value"
     )
 }
+
+/// 裸 hwnd / seat id 的兼容开关；默认一律拒绝。
+fn reject_legacy_args(ctx: &ToolContext, name: &str, args: &Value) -> Result<(), String> {
+    if ctx.handles.legacy_allowed() {
+        return Ok(());
+    }
+    for key in ["hwnd", "seat_id"] {
+        if args.get(key).is_some() {
+            return Err(format!(
+                "{name} 不再接受裸 {key}；请先用 rb_windows_list / rb_seat_start 获取句柄，再用句柄调用。\
+                 排障期可临时设置 REBLEACH_AI_ALLOW_RAW_TARGET=1。"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 句柄里的目标描述 → 执行面目标（实现集中在 `ai::target_from_handle_meta`）。
+fn target_from_claims(
+    claims: &super::handles::HandleClaims,
+) -> Result<super::target::ExecutionTarget, String> {
+    super::target_from_handle_meta(claims)
+}
+
+/// 解析可选 `target` 句柄；返回替换过目标的上下文副本。
+fn resolve_target_arg(ctx: &ToolContext, name: &str, args: &Value) -> Result<Option<ToolContext>, String> {
+    let Some(raw) = args
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let claims = ctx.handles.resolve(raw, &ctx.client_id).map_err(|e| e.to_string())?;
+    let target = target_from_claims(&claims)?;
+    // 句柄可能指向别的目标，grant 必须在新目标上重新判定。
+    if let Some(grant) = &ctx.grant {
+        let risk = super::policy::Risk::parse(Tools::risk(name, args)).unwrap_or(super::policy::Risk::High);
+        grant
+            .check(name, risk, &target, super::now_ms())
+            .map_err(|e| format!("目标句柄不在任务授权范围内: {e}"))?;
+    }
+    Ok(Some(ctx.with_target(target)))
+}
+
+fn issue_target_handle(
+    ctx: &ToolContext,
+    surface: &str,
+    meta: Value,
+    label: impl Into<String>,
+) -> Result<String, String> {
+    let mut payload = if meta.is_object() { meta } else { json!({}) };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("surface".into(), json!(surface));
+    }
+    ctx.handles
+        .issue(
+            &ctx.client_id,
+            super::handles::HandleKind::Target,
+            payload,
+            label,
+            None,
+        )
+        .map(|issued| issued.token)
+        .map_err(|e| e.to_string())
+}
+
+fn issue_seat_handle(ctx: &ToolContext, seat_id: &str, lease_id: &str) -> Result<String, String> {
+    ctx.handles
+        .issue(
+            &ctx.client_id,
+            super::handles::HandleKind::Seat,
+            json!({ "seat_id": seat_id, "lease_id": lease_id }),
+            format!("seat:{seat_id}"),
+            None,
+        )
+        .map(|issued| issued.token)
+        .map_err(|e| e.to_string())
+}
+
+fn issue_element_handle(
+    ctx: &ToolContext,
+    hwnd: u64,
+    pid: u32,
+    node: &super::uia::ElementNode,
+) -> Result<String, String> {
+    ctx.handles
+        .issue(
+            &ctx.client_id,
+            super::handles::HandleKind::Element,
+            super::uia::element_meta(hwnd, pid, node),
+            format!("{}:{}", node.role, node.name),
+            None,
+        )
+        .map(|issued| issued.token)
+        .map_err(|e| e.to_string())
+}
+
+/// UIA 需要窗口目标；Seat 是另一个会话，控制器无法跨会话读取。
+fn window_of(ctx: &ToolContext) -> Result<u64, String> {
+    use super::target::ExecutionTarget;
+    match &ctx.target {
+        ExecutionTarget::Window(w) => Ok(w.hwnd),
+        ExecutionTarget::Seat(_) => Err(
+            "L2 Seat 属于另一个 Windows 会话，控制器进程无法跨会话读取 UIA；\
+             请改用 rb_screenshot + 坐标，或把目标切到窗口（L1）。"
+                .into(),
+        ),
+        ExecutionTarget::Foreground => Err(
+            "UIA 需要窗口目标：先 rb_windows_list 取句柄，再用 rb_target_select 或直接传 target 句柄"
+                .into(),
+        ),
+    }
+}
+
+fn element_locator(
+    ctx: &ToolContext,
+    raw: &str,
+) -> Result<(u64, Vec<u32>), String> {
+    let claims = ctx.handles.resolve(raw, &ctx.client_id).map_err(|e| e.to_string())?;
+    if claims.kind != super::handles::HandleKind::Element {
+        return Err("该句柄不是元素句柄；请先用 rb_ui_tree / rb_ui_find 获取".into());
+    }
+    let (hwnd, path) = super::uia::meta_to_locator(&claims.meta).map_err(|e| e.to_string())?;
+    if let super::target::ExecutionTarget::Window(w) = &ctx.target
+        && w.hwnd != hwnd
+    {
+        return Err(format!(
+            "元素句柄属于窗口 hwnd={hwnd}，与当前目标 hwnd={} 不一致；请重新选择目标或重新查找元素",
+            w.hwnd
+        ));
+    }
+    Ok((hwnd, path))
+}
+
+/// 有租约时只有持有者能操作 Seat；没有租约时保持单人兼容。
+fn ensure_seat_access(ctx: &ToolContext, seat_id: &str) -> Result<Option<super::lease::Lease>, String> {
+    match ctx.leases.validate(seat_id, &ctx.client_id, None) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(super::lease::LeaseError::NotFound) => Ok(None),
+        Err(err) => Err(format!("Seat 正被其他智能体占用：{err}")),
+    }
+}
+
+fn task_id_of(ctx: &ToolContext) -> String {
+    ctx.external_task_id
+        .clone()
+        .or_else(|| ctx.task.as_ref().map(|t| t.id.clone()))
+        .unwrap_or_else(|| ctx.client_id.clone())
+}
+
 
 /// 非前台目标：把观察/动作转给窗口或 Seat 执行面。
 ///
@@ -842,6 +1467,26 @@ pub(crate) fn action_summary(name: &str, args: &Value) -> String {
         "rb_seat_observe" => "从后台 Seat 截图".into(),
         "rb_seat_stop" => "停止后台 Seat".into(),
         "rb_target" => "查看执行面与任务授权".into(),
+        "rb_windows_list" => "列出可操作窗口（签发目标句柄）".into(),
+        "rb_target_select" => "用句柄切换默认目标".into(),
+        "rb_seat_lease" => format!(
+            "Seat 租约 {}",
+            args.get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status")
+        ),
+        "rb_ui_tree" => "读取目标窗口 UIA 元素树".into(),
+        "rb_ui_find" => format!(
+            "查找 UI 元素 {}",
+            args.get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| args
+                    .get("automation_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""))
+        ),
+        "rb_ui_invoke" => "调用 UI 元素（Invoke）".into(),
+        "rb_ui_set_value" => "设置 UI 元素的值".into(),
         _ => name.to_string(),
     }
 }
@@ -1067,6 +1712,14 @@ mod tests {
             router,
             grant: grant.map(Arc::new),
             approval: ApprovalMode::Preapproved,
+            handles: Arc::new(crate::ai::handles::HandleIssuer::with_key(
+                [9u8; 32],
+                std::time::Duration::from_secs(600),
+                false,
+            )),
+            leases: Arc::new(crate::ai::lease::LeaseManager::default()),
+            target_slot: None,
+            client_id: "test-client".into(),
         }
     }
 
@@ -1215,5 +1868,236 @@ mod tests {
         let ctx = ctx(target, router, None);
         let err = Tools::call(&ctx, "rb_screenshot", json!({})).await.unwrap_err();
         assert!(err.contains("不一致"), "{err}");
+    }
+
+    fn window_router() -> TargetRouter {
+        TargetRouter::new(Some(FakeSeat::new("seat-a", SeatKind::ChildSession))).with_window_opener(
+            Arc::new(FakeOpener {
+                seat: FakeSeat::new("window-42", SeatKind::Window),
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn bare_hwnd_is_rejected_by_default() {
+        let ctx = ctx(window_target(), window_router(), None);
+        let err = Tools::call(&ctx, "rb_click", json!({ "x": 1, "y": 2, "hwnd": 42 }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("不再接受裸 hwnd"), "{err}");
+        let err = Tools::call(&ctx, "rb_seat_observe", json!({ "seat_id": "seat-a" }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("不再接受裸 seat_id"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn legacy_flag_restores_raw_args_for_debugging() {
+        let mut ctx = ctx(window_target(), window_router(), None);
+        ctx.handles = Arc::new(crate::ai::handles::HandleIssuer::with_key(
+            [3u8; 32],
+            std::time::Duration::from_secs(60),
+            true,
+        ));
+        let value = Tools::call(&ctx, "rb_click", json!({ "x": 1, "y": 2, "hwnd": 42 }))
+            .await
+            .unwrap();
+        assert_eq!(value["status"], "accepted");
+    }
+
+    #[tokio::test]
+    async fn target_handle_switches_execution_surface() {
+        let ctx = ctx(ExecutionTarget::default(), window_router(), None);
+        let handle = ctx
+            .handles
+            .issue(
+                "test-client",
+                crate::ai::handles::HandleKind::Target,
+                json!({ "surface": "window", "hwnd": 42, "pid": 7, "title": "Notepad" }),
+                "Notepad",
+                None,
+            )
+            .unwrap();
+
+        let shot = Tools::call(&ctx, "rb_screenshot", json!({ "target": handle.token }))
+            .await
+            .unwrap();
+        assert_eq!(shot["width"], 12);
+        assert_eq!(shot["target"]["kind"], "window");
+    }
+
+    #[tokio::test]
+    async fn expired_target_handle_is_rejected() {
+        let mut ctx = ctx(ExecutionTarget::default(), window_router(), None);
+        ctx.handles = Arc::new(crate::ai::handles::HandleIssuer::with_key(
+            [5u8; 32],
+            std::time::Duration::from_secs(60),
+            false,
+        ));
+        let handle = ctx
+            .handles
+            .issue(
+                "test-client",
+                crate::ai::handles::HandleKind::Target,
+                json!({ "surface": "window", "hwnd": 42 }),
+                "Notepad",
+                Some(std::time::Duration::from_millis(1)),
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let err = Tools::call(&ctx, "rb_screenshot", json!({ "target": handle.token }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("handle_expired"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn foreign_handle_is_rejected() {
+        let ctx = ctx(ExecutionTarget::default(), window_router(), None);
+        let handle = ctx
+            .handles
+            .issue(
+                "another-client",
+                crate::ai::handles::HandleKind::Target,
+                json!({ "surface": "window", "hwnd": 42 }),
+                "x",
+                None,
+            )
+            .unwrap();
+        let err = Tools::call(&ctx, "rb_screenshot", json!({ "target": handle.token }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("handle_wrong_owner"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn seat_start_returns_handle_and_lease() {
+        let seat = FakeSeat::new("seat-a", SeatKind::ChildSession);
+        let leases = Arc::new(crate::ai::lease::LeaseManager::default());
+        let router = TargetRouter::new(Some(seat.clone())).with_leases(leases.clone());
+        let mut ctx = ctx(ExecutionTarget::default(), router, None);
+        // 生产中 router 与 ToolContext 共享同一租约实例；测试显式对齐。
+        ctx.leases = leases.clone();
+
+        let value = Tools::call(&ctx, "rb_seat_start", json!({})).await.unwrap();
+        assert_eq!(value["seat"]["state"], "ready");
+        assert!(value["handle"].as_str().unwrap().starts_with("rbh1."));
+        assert_eq!(value["lease"]["owner"], "test-client");
+        assert_eq!(leases.status("seat-a").holder.as_deref(), Some("test-client"));
+    }
+
+    #[tokio::test]
+    async fn second_agent_is_blocked_until_lease_released() {
+        let seat = FakeSeat::new("seat-a", SeatKind::ChildSession);
+        let leases = Arc::new(crate::ai::lease::LeaseManager::default());
+        let router = TargetRouter::new(Some(seat)).with_leases(leases.clone());
+
+        let mut ctx_a = ctx(ExecutionTarget::default(), router.clone(), None);
+        ctx_a.client_id = "agent-a".into();
+        ctx_a.leases = leases.clone();
+        let started = Tools::call(&ctx_a, "rb_seat_start", json!({})).await.unwrap();
+        let lease_id = started["lease"]["id"].as_str().unwrap().to_string();
+
+        let mut ctx_b = ctx(ExecutionTarget::default(), router.clone(), None);
+        ctx_b.client_id = "agent-b".into();
+        ctx_b.leases = leases.clone();
+        let err = Tools::call(&ctx_b, "rb_seat_observe", json!({})).await.unwrap_err();
+        assert!(err.contains("正被其他智能体占用"), "{err}");
+
+        let released = Tools::call(
+            &ctx_a,
+            "rb_seat_lease",
+            json!({ "action": "release", "lease_id": lease_id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(released["action"], "release");
+        // 释放后不再被占用（无租约即视为空闲，保持单人兼容）。
+        let observed = Tools::call(&ctx_b, "rb_seat_observe", json!({})).await.unwrap();
+        assert_eq!(observed["width"], 12);
+    }
+
+    #[tokio::test]
+    async fn seat_stop_releases_leases_and_handles() {
+        let seat = FakeSeat::new("seat-a", SeatKind::ChildSession);
+        let leases = Arc::new(crate::ai::lease::LeaseManager::default());
+        let router = TargetRouter::new(Some(seat)).with_leases(leases.clone());
+        let mut ctx = ctx(ExecutionTarget::default(), router, None);
+        ctx.leases = leases.clone();
+        Tools::call(&ctx, "rb_seat_start", json!({})).await.unwrap();
+        let stopped = Tools::call(&ctx, "rb_seat_stop", json!({})).await.unwrap();
+        assert_eq!(stopped["leases_released"], 1);
+        assert!(leases.status("seat-a").holder.is_none());
+        assert!(ctx.handles.list("test-client").is_empty());
+    }
+
+    #[tokio::test]
+    async fn ui_tools_are_explicit_outside_window_target() {
+        let foreground_ctx = ctx(ExecutionTarget::default(), TargetRouter::default(), None);
+        let err = Tools::call(&foreground_ctx, "rb_ui_tree", json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("需要窗口目标"), "{err}");
+
+        let seat_target = ExecutionTarget::Seat(SeatTarget {
+            id: "seat-a".into(),
+        });
+        let seat_ctx = ctx(
+            seat_target,
+            TargetRouter::new(Some(FakeSeat::new("seat-a", SeatKind::ChildSession))),
+            None,
+        );
+        let err = Tools::call(&seat_ctx, "rb_ui_tree", json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("另一个 Windows 会话"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn element_tool_rejects_target_handle() {
+        let ctx = ctx(window_target(), window_router(), None);
+        let handle = ctx
+            .handles
+            .issue(
+                "test-client",
+                crate::ai::handles::HandleKind::Target,
+                json!({ "surface": "window", "hwnd": 42 }),
+                "x",
+                None,
+            )
+            .unwrap();
+        let err = Tools::call(&ctx, "rb_ui_invoke", json!({ "element": handle.token }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("不是元素句柄"), "{err}");
+    }
+
+    #[test]
+    fn schema_exposes_phase0_tools_and_target_param() {
+        let schemas = Tools::schemas();
+        let names: Vec<String> = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        for expected in [
+            "rb_windows_list",
+            "rb_target_select",
+            "rb_seat_lease",
+            "rb_ui_tree",
+            "rb_ui_find",
+            "rb_ui_invoke",
+            "rb_ui_set_value",
+        ] {
+            assert!(names.contains(&expected.to_string()), "缺少工具 {expected}");
+        }
+        let click = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "rb_click")
+            .unwrap();
+        assert!(click["function"]["parameters"]["properties"]["target"].is_object());
     }
 }

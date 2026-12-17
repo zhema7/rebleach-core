@@ -5,8 +5,10 @@
 //! - `tools/list` 直接使用本地静态 schema，主控端未启动时也能列出工具；
 //! - 高危工具在客户端支持 MRTR（2026-07-28 + elicitation）时返回 `input_required`，
 //!   由 MCP 客户端弹窗审批；批准后带 `requestState` 重试，执行时标记为 preapproved；
-//! - 不支持 MRTR 的旧客户端回退到现有控制器审批 UI（保持兼容）。
+//! - 不支持 MRTR 的旧客户端回退到现有控制器审批 UI（保持兼容）；
+//! - 目标/元素/Seat 句柄由主控端签发（stdio 进程不持有签名密钥），这里只透传与返回。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use rmcp::model::*;
@@ -117,6 +119,14 @@ struct ToolMeta {
     grant_error: Option<String>,
 }
 
+/// 对外宣告的协议版本白名单：只列我们实际验证过的版本。
+pub fn supported_versions() -> Vec<ProtocolVersion> {
+    vec![
+        ProtocolVersion::V_2026_07_28,
+        ProtocolVersion::V_2025_11_25,
+    ]
+}
+
 impl ServerHandler for RebleachMcpServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
@@ -124,6 +134,15 @@ impl ServerHandler for RebleachMcpServer {
         info.protocol_version = ProtocolVersion::V_2026_07_28;
         info.server_info = Implementation::new("rebleach-controller", env!("CARGO_PKG_VERSION"));
         info
+    }
+
+    /// 显式收窄协商版本：2026-07-28（无状态核心 + MRTR）与 2025-11-25（旧客户端）。
+    ///
+    /// `server/discover` 由 rmcp 依据本列表与 `get_info()` 代答（见
+    /// `rmcp::handler::server::ServerHandler::discover` 默认实现），因此这里不重复实现；
+    /// 缩小列表是为了避免向客户端宣告我们未验证过的中间版本。
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Owned(supported_versions())
     }
 
     async fn list_tools(
@@ -403,6 +422,17 @@ mod tests {
     #[test]
     fn approval_response_missing_is_invalid() {
         assert!(approval_from_responses("rb_click", None).is_err());
+    }
+
+    #[test]
+    fn advertised_protocol_versions_are_explicit() {
+        let versions = supported_versions();
+        assert_eq!(versions.len(), 2);
+        assert!(versions.contains(&ProtocolVersion::V_2026_07_28));
+        assert!(versions.contains(&ProtocolVersion::V_2025_11_25));
+        // `server/discover` 由 rmcp 依据该列表代答；这里锁定列表内容，
+        // 防止将来顺手把未验证的版本加进来。
+        assert!(!versions.contains(&ProtocolVersion::V_2025_06_18));
     }
 
     #[test]

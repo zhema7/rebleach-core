@@ -27,6 +27,10 @@ pub struct BridgeState {
     pub router: TargetRouter,
     /// 当前执行面；可通过 `app/target/set` 切换，默认前台。
     pub target: Arc<Mutex<ExecutionTarget>>,
+    /// 目标/元素句柄签发器；MCP 与本地 UI 共用。
+    pub handles: Arc<super::handles::HandleIssuer>,
+    /// Seat 租约；多智能体排队。
+    pub leases: Arc<super::lease::LeaseManager>,
 }
 pub struct LocalBridge {
     pub port: u16,
@@ -175,6 +179,18 @@ async fn handle_connection(stream: std::net::TcpStream, state: BridgeState) -> R
 }
 
 pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Result<Value, String> {
+    let result = rpc_call_inner(state, method, params).await;
+    // 句柄/租约事件由工具层与 RPC 层共同产生，统一在这里进审计链。
+    for event in state.handles.drain_audit() {
+        state.runtime.push_event("mcp-external", "handle", event);
+    }
+    for event in state.leases.drain_events() {
+        state.runtime.push_event("mcp-external", "lease", event);
+    }
+    result
+}
+
+async fn rpc_call_inner(state: &BridgeState, method: &str, params: Value) -> Result<Value, String> {
     match method {
         "mcp/tools/list" => {
             let tools = Tools::schemas()
@@ -271,6 +287,10 @@ pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Resul
                 } else {
                     ApprovalMode::Runtime
                 },
+                handles: state.handles.clone(),
+                leases: state.leases.clone(),
+                target_slot: Some(state.target.clone()),
+                client_id: state.client_id.clone(),
             };
             state.runtime.push_event(
                 &task_id,
@@ -371,17 +391,101 @@ pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Resul
         }
         "app/grant/list" => Ok(json!({ "grants": state.grants.snapshot() })),
         "app/target/set" => {
+            // 句柄优先；裸 target 仅在兼容开关打开时允许非前台目标。
+            if let Some(raw) = params.get("handle").and_then(|v| v.as_str()) {
+                let claims = state
+                    .handles
+                    .resolve(raw, &state.client_id)
+                    .map_err(|e| e.to_string())?;
+                let target: ExecutionTarget = super::target_from_handle_meta(&claims)?;
+                *state.target.lock() = target.clone();
+                return Ok(json!({ "target": target, "handle_id": claims.id }));
+            }
             let raw = params.get("target").cloned().unwrap_or(params);
             let target: ExecutionTarget =
                 serde_json::from_value(raw).map_err(|e| format!("target 参数无效: {e}"))?;
+            if !target.is_foreground() && !state.handles.legacy_allowed() {
+                return Err(
+                    "不再接受裸 hwnd / seat id 设置目标；请先调用 app/handles/issue 获取句柄，\
+                     或设置 REBLEACH_AI_ALLOW_RAW_TARGET=1 做排障"
+                        .into(),
+                );
+            }
             *state.target.lock() = target.clone();
             Ok(json!({ "target": target }))
         }
-        "app/target/get" => Ok(json!({
-            "target": state.target.lock().clone(),
-            "seat": state.router.seat_status(),
-            "window_wired": state.router.window_wired(),
-        })),
+        "app/target/get" => {
+            let seat_id = state.router.seat_id();
+            Ok(json!({
+                "target": state.target.lock().clone(),
+                "seat": state.router.seat_status(),
+                "lease": seat_id.map(|id| state.leases.status(&id)),
+                "handles": state.handles.stats(),
+                "legacy_raw_target": state.handles.legacy_allowed(),
+                "window_wired": state.router.window_wired(),
+            }))
+        }
+        "app/handles/issue" => {
+            let kind = params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("target");
+            let kind = super::handles::HandleKind::parse(kind)
+                .ok_or("kind 必须是 target / seat / element")?;
+            let meta = params
+                .get("meta")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let label = params
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("manual");
+            let ttl = params
+                .get("ttl_ms")
+                .and_then(|v| v.as_i64())
+                .map(|ms| std::time::Duration::from_millis(ms.max(1) as u64));
+            let issued = state
+                .handles
+                .issue(&state.client_id, kind, meta, label, ttl)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "handle": issued.token,
+                "id": issued.id,
+                "kind": kind.as_str(),
+                "expires_at_ms": issued.expires_at_ms,
+            }))
+        }
+        "app/handles/revoke" => {
+            if let Some(subject) = params.get("subject").and_then(|v| v.as_str()) {
+                return Ok(json!({ "revoked": state.handles.revoke_subject(subject) }));
+            }
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or("缺少 id 或 subject")?;
+            Ok(json!({ "revoked": state.handles.revoke(id) as u8 }))
+        }
+        "app/handles/list" => {
+            let subject = params
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&state.client_id);
+            Ok(json!({
+                "handles": state.handles.list(subject),
+                "stats": state.handles.stats(),
+            }))
+        }
+        "app/lease/status" => {
+            let seat_id = state
+                .router
+                .seat_id()
+                .ok_or("后台 Seat 尚未接线（L2 SeatSession 未注入）")?;
+            Ok(json!({ "status": state.leases.status(&seat_id) }))
+        }
+        "app/lease/release" => {
+            let released = state.leases.release_owner(&state.client_id);
+            Ok(json!({ "released": released }))
+        }
         "app/seat/status" => Ok(json!({
             "seat": state.router.seat_status(),
             "window_wired": state.router.window_wired(),
@@ -395,7 +499,9 @@ pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Resul
         }
         "app/stop" => {
             state.runtime.stop_task();
-            Ok(json!({ "ok": true }))
+            let released = state.leases.release_owner(&state.client_id);
+            let revoked = state.handles.revoke_subject(&state.client_id);
+            Ok(json!({ "ok": true, "leases_released": released, "handles_revoked": revoked }))
         }
         _ => Err(format!("未知 RPC 方法: {method}")),
     }
