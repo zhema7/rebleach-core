@@ -1,0 +1,200 @@
+//! Web 只读查看端（RBF1 over 信令 WS）的被控端推流器。
+//!
+//! 服务端契约见 `docs/Phase2-WebViewer-协议.md`：
+//! - 服务端收到 `mode:"view"`/`"record"` 票据的连接后，向被控端发 `Incoming{viewer:true}`；
+//! - 被控端**不建 WebRTC、不等 SDP**，直接在既有 WS 上发 `RBF1` 二进制媒体帧（§6）
+//!   和 `viewer_payload` 文本帧（§5）；
+//! - 收到 `viewer_control` 时按白名单处理（ping/media_feedback/request_keyframe），
+//!   `viewer_left` 后最后一个 viewer 断开即停止采集。
+//!
+//! 编码流与 WebRTC 主控端**共用同一条采集/编码管线**（`video::spawn_capture_supervisor`），
+//! 因此不会出现"两路编码抢 CPU"的问题；两条链路的帧各自独立编号、互不影响。
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use tokio::sync::mpsc;
+use tracing::{debug, info};
+
+use crate::protocol::{ControlMsg, WsMsg};
+use crate::rbf1::{self, DEFAULT_MAX_FRAME, KIND_VIDEO};
+use crate::video;
+
+
+/// 进程启动以来的毫秒数（RBF1 的 `ts_ms` 用，单调时钟）
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// 统计（与 WebRTC 链路同构，供 `viewer_payload` 的 stats 与 AIMD 使用）
+pub struct ViewerPush {
+    pub stats: Arc<video::Stats>,
+    task: tokio::task::JoinHandle<()>,
+    frames_dropped: Arc<AtomicU64>,
+}
+
+impl ViewerPush {
+    /// 丢弃的帧数（链路拥塞 / WS 写队列满）
+    pub fn frames_dropped(&self) -> u64 {
+        self.frames_dropped.load(Ordering::Relaxed)
+    }
+
+    /// 最后一个 viewer 离开时调用：停止采集与推流
+    pub fn stop(self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for ViewerPush {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// 启动一路 RBF1 推流（每个被控端进程最多一路，多 viewer 共享同一编码流）。
+///
+/// `ws_tx`：写线程的二进制帧队列（`Vec<u8>` = 一条完整 RBF1 WS 帧）；
+/// `ctl_tx`：文本出站通道，用于每秒一次的 `stats`；
+/// 返回的 [`ViewerPush`] 需要一直持有，drop 即停。
+pub fn spawn(
+    ws_tx: mpsc::Sender<Vec<u8>>,
+    ctl_tx: mpsc::UnboundedSender<WsMsg>,
+    fps: u64,
+) -> ViewerPush {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(video::SEND_QUEUE_CAP);
+    let stats = Arc::new(video::Stats::new(video::DEFAULT_BITRATE));
+    let cap = video::spawn_capture_supervisor(tx, fps, stats.clone());
+    let dropped = Arc::new(AtomicU64::new(0));
+    let dropped_task = dropped.clone();
+    let stats_task = stats.clone();
+
+    let task = tokio::spawn(async move {
+        // 采集句柄必须活到任务结束，否则采集线程会被回收
+        let _cap = cap;
+        let mut seq: u32 = 0;
+        let mut sent: u64 = 0;
+        let mut last = Instant::now();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    // Web viewer 的 feedback 与 WebRTC 主控端共用同一套 AIMD：
+                    // RBF1 走可靠有序的 WS，没有 DC 排队，所以 buffered 恒为 0。
+                    let goodput = stats_task.remote_goodput_kbps.load(Ordering::Relaxed) as f32;
+                    video::adapt_bitrate(&stats_task, 0, goodput);
+                    // §5：agent → viewer 的 stats（viewer 为空 = 广播给该设备所有 viewer）
+                    let msg = ControlMsg::Stats {
+                        fps: stats_task.fps_target.load(Ordering::Relaxed) as f32,
+                        kbps: stats_task.bitrate.load(Ordering::Relaxed) as f32 / 1000.0,
+                        buffered: 0,
+                    };
+                    let _ = ctl_tx.send(WsMsg::ViewerPayload {
+                        viewer: String::new(),
+                        payload: msg.to_json(),
+                    });
+                }
+                got = rx.recv() => {
+                    let Some(payload) = got else { break };
+                    // 队列里是 `[1B key][Annex-B]`
+                    let Some((key, au)) = crate::session::split_key_prefix(payload) else {
+                        continue;
+                    };
+                    let (w, h) = rbf1::au_dimensions(au);
+                    let frags = rbf1::fragment(
+                        seq,
+                        KIND_VIDEO,
+                        key,
+                        now_ms(),
+                        w,
+                        h,
+                        &au,
+                        DEFAULT_MAX_FRAME,
+                    );
+                    // 整帧要么全发要么不发：只发一半会让 viewer 解出坏帧
+                    if ws_tx.capacity() < frags.len() {
+                        dropped_task.fetch_add(1, Ordering::Relaxed);
+                        debug!("RBF1 推流队列满（{} 片），丢弃该帧", frags.len());
+                        continue;
+                    }
+                    let mut ok = true;
+                    for f in frags {
+                        if ws_tx.try_send(f).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        dropped_task.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    seq = seq.wrapping_add(1);
+                    sent += 1;
+                    last = Instant::now();
+                }
+            }
+        }
+        info!(
+            "🛑 RBF1 推流结束：已发 {sent} 帧，丢 {} 帧，最后一帧 {:.1}s 前",
+            dropped_task.load(Ordering::Relaxed),
+            last.elapsed().as_secs_f32()
+        );
+    });
+
+    info!("🌐 已启动 Web 查看端推流（RBF1，fps={fps}）");
+    ViewerPush {
+        stats,
+        task,
+        frames_dropped: dropped,
+    }
+}
+
+/// 处理 viewer 发来的控制消息（服务端已做白名单，这里再兜一层）。
+///
+/// 返回需要回给该 viewer 的文本消息（`pong` 等）。
+pub fn handle_control(stats: &video::Stats, payload: &str) -> Option<ControlMsg> {
+    let m: ControlMsg = serde_json::from_str(payload).ok()?;
+    if !crate::protocol::viewer_allows(&m) {
+        debug!("RBF1 viewer 发来非白名单消息，已忽略");
+        return None;
+    }
+    match m {
+        ControlMsg::Ping { t_ms } => Some(ControlMsg::Pong { t_ms }),
+        ControlMsg::RequestKeyframe => {
+            stats.keyframe_req.fetch_add(1, Ordering::Relaxed);
+            info!("🖼️ Web viewer 请求关键帧");
+            None
+        }
+        ControlMsg::MediaFeedback {
+            recv_fps,
+            lost_frames,
+            goodput_kbps,
+            jitter_ms,
+            rtt_ms,
+        } => {
+            stats
+                .remote_fps_x10
+                .store((recv_fps * 10.0) as u32, Ordering::Relaxed);
+            stats
+                .remote_goodput_kbps
+                .store(goodput_kbps as u32, Ordering::Relaxed);
+            stats.remote_rtt_ms.store(rtt_ms as u32, Ordering::Relaxed);
+            // lost_frames 是窗口内绝对数，折算成千分比
+            let total = recv_fps.max(0.0) + lost_frames as f32;
+            let permille = if total > 0.0 {
+                (lost_frames as f32 * 1000.0 / total) as u32
+            } else {
+                0
+            };
+            stats
+                .remote_loss_permille
+                .store(permille, Ordering::Relaxed);
+            debug!(
+                "RBF1 feedback: {recv_fps:.1}fps, 丢 {lost_frames}, jitter {jitter_ms:.1}ms, rtt {rtt_ms:.1}ms"
+            );
+            None
+        }
+        _ => None,
+    }
+}

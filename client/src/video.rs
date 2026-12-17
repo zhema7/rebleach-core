@@ -1485,7 +1485,7 @@ async fn send_frame(
 /// - 主控端反馈丢失 >3% 或队列延迟 >260ms → 码率 ×0.75（并参考实测吞吐）
 /// - 丢失 <1% 且队列健康 → 码率 ×1.15
 /// - 上限 8Mbps、下限 150kbps；主控端手动指定画质时不自动调整
-fn adapt_bitrate(stats: &Stats, buffered: u64, capacity_kbps: f32) {
+pub(crate) fn adapt_bitrate(stats: &Stats, buffered: u64, capacity_kbps: f32) {
     if stats.manual.load(Ordering::Relaxed) {
         return;
     }

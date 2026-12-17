@@ -2109,7 +2109,9 @@ fn viewer_status(sink: &ViewerSink, s: impl Into<String>) {
 }
 
 /// `[1B key][Annex-B]` → (key, Annex-B)。空负载/只有前缀时返回 None。
-fn split_key_prefix(mut payload: Vec<u8>) -> Option<(bool, Vec<u8>)> {
+/// 仅 Web 查看端推流器（desktop）使用。
+#[cfg(feature = "desktop")]
+pub(crate) fn split_key_prefix(mut payload: Vec<u8>) -> Option<(bool, Vec<u8>)> {
     if payload.is_empty() {
         return None;
     }
@@ -2173,32 +2175,37 @@ impl ReconnectPolicy {
     }
 }
 
-/// 只读会话入口：以 controller 身份注册，凭 `mode:"record"` 的 ticket 接入
-/// （ticket 走既有的 `Connect.auth`，服务端据此把 Incoming 标成 viewer）。
+/// 只读会话入口（Web 查看端 / 录制端）。
 ///
-/// 只创建 `screen`（控制面）/`media`（视频）/`audio` 三条通道，
-/// **不创建 input / term / file / tunnel**，因此物理上不可能注入输入。
+/// 传输是信令 WS 上的 `RBF1` 帧（见 `docs/Phase2-WebViewer-协议.md`）：
+/// **不存在 WebRTC 通道，也不存在任何输入注入路径**。`cfg.auth` 放服务端签发的
+/// `mode:"view"|"record"` 票据（一次性、TTL 30s）。
 pub async fn run_viewer(cfg: SessionConfig, sink: ViewerSink) -> Result<()> {
-    let key_path = cfg
-        .key_file
-        .clone()
-        .unwrap_or_else(identity::default_key_file);
-    let id = Identity::load_or_generate(&key_path).context("加载/生成设备身份密钥失败")?;
-    let fp = identity::fingerprint(&id.pubkey_b64());
-    info!("🔑 只读端身份 {} (公钥指纹 {fp})", key_path.display());
-    let tofu_path = identity::default_tofu_file(&key_path);
+    run_viewer_with(cfg, sink, true).await
+}
+
+/// `feedback=false`：record 模式不解码，不回填 MediaFeedback（服务端也会拒绝）
+pub async fn run_viewer_with(cfg: SessionConfig, sink: ViewerSink, feedback: bool) -> Result<()> {
     let mut policy = ReconnectPolicy::new();
     loop {
         let started = std::time::Instant::now();
-        let outcome = viewer_session_once(&cfg, sink.clone(), &id, &tofu_path).await;
+        let outcome = viewer_session_once(&cfg, sink.clone(), feedback).await;
+        // 票据一次性：一旦服务端消费过（进入过会话），断开后重连必然 401，
+        // 因此直接收尾（录制端会封段），由调用方重新拉票后重开。
+        if matches!(&outcome, Ok(o) if o.streamed) {
+            let reason = "只读连接结束（票据为一次性，继续录制/观看需重新签发）".to_string();
+            warn!("🔚 {reason}");
+            sink(ViewerEvent::Ended(reason));
+            return Ok(());
+        }
         match policy.on_session_end(started.elapsed()) {
             ReconnectDecision::GiveUp => {
                 let reason = match &outcome {
-                    Ok(()) => "信令断开".to_string(),
+                    Ok(_) => "信令断开".to_string(),
                     Err(e) => format!("{e:#}"),
                 };
                 warn!(
-                    "🔚 只读会话重连 {} 次仍未恢复，放弃：{reason}",
+                    "🔚 只读会话重连 {} 次仍未建立，放弃：{reason}",
                     policy.attempt()
                 );
                 sink(ViewerEvent::Ended(reason));
@@ -2206,13 +2213,13 @@ pub async fn run_viewer(cfg: SessionConfig, sink: ViewerSink) -> Result<()> {
             }
             ReconnectDecision::Retry { delay, attempt } => {
                 let reason = match &outcome {
-                    Ok(()) => "信令断开".to_string(),
+                    Ok(_) => "信令断开".to_string(),
                     Err(e) => format!("{e:#}"),
                 };
                 viewer_status(
                     &sink,
                     format!(
-                        "连接中断（{reason}），{:.0}s 后重连（第 {attempt} 次）…",
+                        "连接中断（{reason}），{:.0}s 后重试（第 {attempt} 次）…",
                         delay.as_secs_f64()
                     ),
                 );
@@ -2222,443 +2229,217 @@ pub async fn run_viewer(cfg: SessionConfig, sink: ViewerSink) -> Result<()> {
     }
 }
 
-/// 单次只读会话：信令 → 建连 → 收音视频。返回即代表本次连接结束。
+/// 进程启动以来的毫秒数（Ping 的 t_ms 用；与编码侧无关，故不复用 `video::proc_ms`）
+fn viewer_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// 只读会话一次连接的结局
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ViewerOutcome {
+    /// 是否已经收到过 `viewer_joined`/媒体（true = 票据已被服务端消费，不能再重连）
+    streamed: bool,
+}
+
+/// `/ws?ticket=…`：服务端同等支持 `Authorization: Bearer` 与 query 参数，
+/// 浏览器只能走 query，这里与浏览器保持同一条路径，便于两侧行为一致。
+fn with_ticket(server: &str, ticket: &str) -> String {
+    let sep = if server.contains('?') { '&' } else { '?' };
+    let mut enc = String::with_capacity(ticket.len());
+    for b in ticket.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            enc.push(*b as char);
+        } else {
+            enc.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("{server}{sep}ticket={enc}")
+}
+
+/// 单次只读会话：`?ticket=` 升级 → 收 RBF1 媒体帧 → 交给 sink。
+///
+/// 服务端契约（`docs/Phase2-WebViewer-协议.md`）：
+/// - viewer/recorder 凭一次性票据升级 `/ws`，**不注册、不发 SDP、不建 WebRTC**；
+/// - 下行媒体是 WS 二进制帧 `RBF1`（见 [`crate::rbf1`]），控制消息是 `viewer_payload` 文本帧；
+/// - 上行只允许 `hello` / `ping` / `request_keyframe` / `media_feedback`（record 模式禁 feedback），
+///   服务端在转发层白名单校验，本端代码里也没有任何输入/控制消息的发送路径。
 async fn viewer_session_once(
     cfg: &SessionConfig,
     sink: ViewerSink,
-    identity: &Identity,
-    tofu_path: &std::path::Path,
-) -> Result<()> {
-    let target = cfg
-        .peer
+    feedback: bool,
+) -> Result<ViewerOutcome> {
+    let ticket = cfg
+        .auth
         .clone()
-        .ok_or_else(|| anyhow!("只读会话需要目标设备 ID（--target）"))?;
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| anyhow!("Web 查看/录制需要服务端签发的票据（--ticket，mode=view|record）"))?;
     viewer_status(&sink, format!("连接 {} ...", cfg.server));
-    let (ws, _resp) = crate::tls::connect_signaling(&cfg.server)
+    let url = with_ticket(&cfg.server, &ticket);
+    let (ws, _resp) = crate::tls::connect_signaling(&url)
         .await
         .with_context(|| format!("连接 {} 失败", cfg.server))?;
-    info!("✅ 只读端 WebSocket 已连接");
+    info!("✅ 只读端 WebSocket 已连接（ticket 升级）");
     let (mut ws_sink, mut ws_stream) = ws.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMsg>();
-    tokio::spawn(async move {
-        while let Some(m) = out_rx.recv().await {
-            match serde_json::to_string(&m) {
-                Ok(j) => {
-                    if ws_sink.send(Message::Text(j.into())).await.is_err() {
-                        break;
-                    }
-                }
-                Err(e) => warn!("序列化出站消息失败: {e}"),
-            }
-        }
-    });
 
-    out_tx.send(WsMsg::Register {
-        id: cfg.id.clone(),
-        role: Role::Controller,
-        pubkey: identity.pubkey_b64(),
-        hostname: identity::hostname(),
-        info: device_info(),
-    })?;
-    out_tx.send(WsMsg::Connect {
-        target: target.clone(),
-        auth: cfg.auth.clone(),
-    })?;
-    info!("📤 只读连接请求 -> {target}（ticket 已随 Connect.auth 上报）");
+    // hello：与浏览器页面同一套能力声明（record 模式不声明 feedback，服务端也会拒）
+    let mut caps = vec!["webcodecs".to_string(), "audio-worklet".to_string()];
+    if feedback {
+        caps.push("feedback".to_string());
+    }
+    let hello = ControlMsg::Hello { proto: 2, caps };
+    ws_sink
+        .send(Message::Text(hello.to_json().into()))
+        .await
+        .context("发送只读 Hello 失败")?;
 
-    let mut session: Option<Session> = None;
-    let mut pending_ice: Vec<String> = Vec::new();
-    let mut remote_set = false;
-    let mut active_peer: Option<String> = Some(target.clone());
-    let mut ka = tokio::time::interval(Duration::from_secs(15));
-    let (closed_tx, mut closed_rx) =
-        mpsc::unbounded_channel::<(String, RTCPeerConnectionState)>();
+    let mut asm = crate::rbf1::Assembler::new();
+    let mut streamed = false;
+    let mut frames: u64 = 0;
+    let mut bytes: u64 = 0;
+    let mut last_frame = std::time::Instant::now();
+    let mut last_seq: Option<u32> = None;
+    let mut lost: u64 = 0;
+    // feedback 统计窗口
+    let mut win_frames: u64 = 0;
+    let mut win_bytes: u64 = 0;
+    let mut win_start = std::time::Instant::now();
+    let mut rtt_ms: f32 = 0.0;
+    let mut pending_ping: Option<std::time::Instant> = None;
+    let mut last_status = std::time::Instant::now();
+
+    let mut ping_tick = tokio::time::interval(Duration::from_millis(1000));
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut fb_tick = tokio::time::interval(Duration::from_millis(200));
+    fb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
-            _ = ka.tick() => {
-                let _ = out_tx.send(heartbeat());
-            }
-            Some((_peer, state)) = closed_rx.recv() => {
-                if let Some(s) = session.take() {
-                    warn!("🔌 只读会话断开 ({state})");
-                    s.teardown();
-                    viewer_status(&sink, "连接已断开，准备重连…");
+            _ = ping_tick.tick() => {
+                pending_ping = Some(std::time::Instant::now());
+                let msg = ControlMsg::Ping { t_ms: viewer_now_ms() };
+                if ws_sink.send(Message::Text(msg.to_json().into())).await.is_err() {
+                    break;
                 }
-                remote_set = false;
-                pending_ice.clear();
             }
-            msg_res = ws_stream.next() => {
-                let Some(Ok(msg)) = msg_res else {
-                    info!("信令断开");
+            _ = fb_tick.tick(), if feedback => {
+                let dt = win_start.elapsed().as_secs_f32().max(0.001);
+                let fps = win_frames as f32 / dt;
+                let goodput = win_bytes as f32 * 8.0 / (dt * 1000.0);
+                let msg = ControlMsg::MediaFeedback {
+                    recv_fps: fps,
+                    lost_frames: lost.min(u32::MAX as u64) as u32,
+                    goodput_kbps: goodput,
+                    jitter_ms: 0.0,
+                    rtt_ms,
+                };
+                win_frames = 0;
+                win_bytes = 0;
+                lost = 0;
+                win_start = std::time::Instant::now();
+                if ws_sink.send(Message::Text(msg.to_json().into())).await.is_err() {
+                    break;
+                }
+                // 2s 没有帧：请求关键帧（解码器卡住/丢参考帧时自救）
+                if last_frame.elapsed() >= Duration::from_secs(2) {
+                    let kf = ControlMsg::RequestKeyframe;
+                    if ws_sink.send(Message::Text(kf.to_json().into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            msg = ws_stream.next() => {
+                let Some(Ok(msg)) = msg else {
+                    info!("只读 WS 断开");
                     break;
                 };
-                let text = match msg {
-                    Message::Text(t) => t.to_string(),
-                    Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
-                    Message::Close(_) => break,
-                    _ => continue,
-                };
-                let Ok(ws_msg) = serde_json::from_str::<WsMsg>(&text) else {
-                    warn!("解析服务器消息失败: {text}");
-                    continue;
-                };
-                match ws_msg {
-                    WsMsg::Incoming { from, peer_pubkey, viewer } => {
-                        info!("📨 Incoming 来自 {from}（viewer={viewer}），建立只读会话...");
-                        if !viewer {
-                            // 服务端未标记只读：仍按只读处理（本端根本不发输入），但留痕便于排查
-                            warn!("⚠️ 服务端未把本次连接标记为 viewer（旧版本？），本端仍以只读方式运行");
-                        }
-                        active_peer = Some(from.clone());
-                        match identity::tofu_check(tofu_path, &from, &peer_pubkey) {
-                            Ok(TofuResult::Pinned) => viewer_status(
-                                &sink,
-                                format!("已固定 {from} 公钥指纹 {}", identity::fingerprint(&peer_pubkey)),
-                            ),
-                            Ok(TofuResult::Match) => {}
-                            Ok(TofuResult::Mismatch) => {
-                                error!("⚠️ {from} 公钥与已固定值不一致，拒绝连接");
-                                let _ = out_tx.send(WsMsg::SessionEnd { peer: from, reason: "pubkey_mismatch".into() });
-                                continue;
-                            }
-                            Err(e) => warn!("TOFU 检查失败（继续）: {e}"),
-                        }
-                        remote_set = false;
-                        pending_ice.clear();
-                        if let Some(old) = session.take() {
-                            warn!("收到 {from} 的重复 Incoming，先清理旧只读会话");
-                            old.teardown();
-                        }
-                        match setup_viewer(&out_tx, sink.clone(), from.clone(), closed_tx.clone(), cfg.ice_servers.as_slice(), identity).await {
-                            Ok(s) => {
-                                session = Some(s);
-                                viewer_status(&sink, format!("已连接 {from}，等待音视频..."));
-                            }
-                            Err(e) => {
-                                error!("建立只读会话失败: {e:#}");
-                                viewer_status(&sink, format!("建立失败: {e}"));
-                            }
-                        }
-                    }
-                    WsMsg::Sdp { kind: SdpKind::Answer, data, sig, .. } => {
-                        let Some(s) = &session else {
-                            warn!("收到 answer 但无会话");
+                match msg {
+                    Message::Text(t) => {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else {
                             continue;
                         };
-                        let peer_id = active_peer.clone().unwrap_or_default();
-                        let pinned = identity::pinned_pubkey(tofu_path, &peer_id).ok().flatten();
-                        let ok = pinned
-                            .map(|pk| sig.as_deref().map(|sg| identity::verify_detached(&pk, &data, sg)).unwrap_or(false))
-                            .unwrap_or(false);
-                        if !ok {
-                            error!("⚠️ answer 验签失败，中断只读会话");
-                            let _ = out_tx.send(WsMsg::SessionEnd { peer: peer_id, reason: "bad_signature".into() });
-                            if let Some(s) = session.take() {
-                                s.teardown();
+                        match v.get("type").and_then(|x| x.as_str()) {
+                            Some("viewer_joined") => {
+                                streamed = true;
+                                let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("view");
+                                let session = v.get("session_id").and_then(|x| x.as_str()).unwrap_or("");
+                                let online = v.get("agent_online").and_then(|x| x.as_bool()).unwrap_or(true);
+                                info!("🔗 已加入只读会话 {session}（mode={mode}, agent_online={online}）");
+                                viewer_status(&sink, format!("已加入只读会话 {session}（mode={mode}）"));
+                                if !online {
+                                    viewer_status(&sink, "被控端离线，等待上线…");
+                                }
                             }
-                            remote_set = false;
-                            pending_ice.clear();
-                            continue;
-                        }
-                        let sdp_str = String::from_utf8(data).context("answer SDP 非 UTF-8")?;
-                        let answer = RTCSessionDescription::answer(sdp_str).context("解析 answer SDP")?;
-                        s.pc.set_remote_description(answer).await?;
-                        remote_set = true;
-                        info!("✅ 已设置远端 answer（验签通过）");
-                        add_remote_candidates(&s.pc, pending_ice.drain(..)).await;
-                    }
-                    WsMsg::Sdp { kind, .. } => warn!("不匹配角色的 SDP (kind={kind:?})"),
-                    WsMsg::Ice { candidates, .. } => {
-                        if remote_set {
-                            if let Some(s) = &session {
-                                add_remote_candidates(&s.pc, candidates).await;
+                            Some("viewer_payload") => {
+                                let Some(p) = v.get("payload").and_then(|x| x.as_str()) else {
+                                    continue;
+                                };
+                                let Ok(cm) = serde_json::from_str::<ControlMsg>(p) else {
+                                    continue;
+                                };
+                                match cm {
+                                    ControlMsg::Pong { .. } => {
+                                        if let Some(t0) = pending_ping.take() {
+                                            rtt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                                        }
+                                    }
+                                    ControlMsg::Stats { fps, kbps, .. } => {
+                                        if last_status.elapsed() >= Duration::from_secs(1) {
+                                            last_status = std::time::Instant::now();
+                                            viewer_status(&sink, format!("链路 {fps:.0}fps / {kbps:.0}kbps / RTT {rtt_ms:.0}ms"));
+                                        }
+                                    }
+                                    other => tracing::debug!("只读端忽略控制消息: {other:?}"),
+                                }
                             }
-                        } else {
-                            pending_ice.extend(candidates);
+                            _ => {}
                         }
                     }
-                    WsMsg::Turn { urls, username, credential, ttl } => {
-                        info!("🔐 收到 TURN 临时凭据（有效 {ttl}s）");
-                        *TURN_CREDS.lock() = Some(TurnCreds { urls, username, credential });
-                    }
-                    WsMsg::Error { code, message } => {
-                        error!("❌ 服务器错误 [{code}]: {message}");
-                        viewer_status(&sink, format!("错误: {message}"));
-                    }
-                    WsMsg::Evict { peer, reason } => {
-                        warn!("⚠️ 被驱逐 peer={peer} reason={reason}");
-                        if let Some(s) = session.take() {
-                            s.teardown();
+                    Message::Binary(b) => {
+                        if let Some(f) = asm.push(&b) {
+                            streamed = true;
+                            last_frame = std::time::Instant::now();
+                            if let Some(prev) = last_seq {
+                                let gap = f.seq.wrapping_sub(prev).saturating_sub(1) as u64;
+                                lost = lost.saturating_add(gap);
+                            }
+                            last_seq = Some(f.seq);
+                            frames += 1;
+                            win_frames += 1;
+                            if f.kind == crate::rbf1::KIND_VIDEO {
+                                bytes += f.data.len() as u64;
+                                win_bytes += f.data.len() as u64;
+                                sink(ViewerEvent::Video {
+                                    key: f.key,
+                                    ts_ms: f.ts_ms.min(u32::MAX as u64) as u32,
+                                    data: f.data,
+                                });
+                            } else {
+                                sink(ViewerEvent::Audio(f.data));
+                            }
                         }
-                        remote_set = false;
-                        pending_ice.clear();
-                        break;
                     }
-                    WsMsg::SessionEnd { peer, reason } => {
-                        info!("🔚 只读会话结束 peer={peer} reason={reason}");
-                        viewer_status(&sink, format!("会话结束: {reason}"));
-                        if let Some(s) = session.take() {
-                            s.teardown();
-                        }
-                        remote_set = false;
-                        pending_ice.clear();
-                        break;
-                    }
-                    // 紧急控制只针对被控端 Agent，录制端只确认不执行
-                    WsMsg::Emergency { action, .. } => {
-                        info!("🚨 收到紧急控制 {action}（只读端不执行）");
-                        let _ = out_tx.send(WsMsg::EmergencyAck { action, ok: true });
-                    }
+                    Message::Close(_) => break,
                     _ => {}
                 }
             }
         }
     }
 
-    if let Some(s) = session.take() {
-        s.teardown();
-    }
-    Ok(())
+    asm.flush();
+    info!(
+        "🔚 只读会话结束：{frames} 帧 / {:.1} KiB，残片 {}，非法帧 {}",
+        bytes as f64 / 1024.0,
+        asm.incomplete(),
+        asm.invalid()
+    );
+    Ok(ViewerOutcome { streamed })
 }
 
-/// 只读端建连：只创建 screen(ctrl)/media/audio 三条通道。
-async fn setup_viewer(
-    out_tx: &mpsc::UnboundedSender<WsMsg>,
-    sink: ViewerSink,
-    peer: String,
-    closed_tx: mpsc::UnboundedSender<(String, RTCPeerConnectionState)>,
-    ice_servers: &[String],
-    identity: &Identity,
-) -> Result<Session> {
-    let api = build_api();
-    let pc = Arc::new(
-        api.new_peer_connection(build_rtc_config(ice_servers))
-            .await?,
-    );
-    info!("🧩 只读端 PeerConnection 创建");
-    watch_peer_disconnect(&pc, peer.clone(), closed_tx);
-    spawn_pair_report(
-        pc.clone(),
-        None,
-        Default::default(),
-        Default::default(),
-    );
 
-    // 只读协议面：screen 承载 Hello/Ping/Pong/MediaFeedback，media 承载分片视频，
-    // audio 承载音频包。**不创建 input/term/file/tunnel**：物理上没有注入入口。
-    let dc = pc.create_data_channel("screen", None).await?;
-    let dc_media = pc.create_data_channel("media", media_dc_init()).await?;
-    let dc_audio = pc.create_data_channel("audio", audio_dc_init()).await?;
-    info!("📡 只读通道已创建：screen / media / audio");
-
-    let tasks: TaskList = Default::default();
-
-    // —— 视频：M1 分片重组（含 FEC）+ 旧协议 FrameAssembler 回退 ——
-    let reassembler = Arc::new(parking_lot::Mutex::new(crate::media::MediaReassembler::new()));
-    {
-        let asm = reassembler.clone();
-        let sink_m = sink.clone();
-        dc_media.on_message(Box::new(move |msg: DataChannelMessage| {
-            let asm = asm.clone();
-            let sink2 = sink_m.clone();
-            Box::pin(async move {
-                if msg.is_string {
-                    return;
-                }
-                let (frame, ts) = {
-                    let mut g = asm.lock();
-                    match g.feed(&msg.data, now_ms()) {
-                        Some(f) => (f, g.last_capture_ts_ms()),
-                        None => return,
-                    }
-                };
-                if let Some((key, data)) = split_key_prefix(frame) {
-                    sink2(ViewerEvent::Video { key, ts_ms: ts, data });
-                }
-            })
-        }));
-    }
-    // 旧被控端（无 media 通道）会把 8 字节头 + 16KB 分片发到 screen 上
-    let legacy = {
-        let sink_l = sink.clone();
-        Arc::new(parking_lot::Mutex::new(crate::frame_assembler::FrameAssembler::new(
-            move |frame: Vec<u8>| {
-                if let Some((key, data)) = split_key_prefix(frame) {
-                    sink_l(ViewerEvent::Video {
-                        key,
-                        ts_ms: now_ms() as u32,
-                        data,
-                    });
-                }
-            },
-        )))
-    };
-
-    // 100ms 轮询：丢帧 → 请求关键帧；200ms 回 MediaFeedback；1s Ping 测 RTT
-    let rtt_ewma: Arc<parking_lot::Mutex<f64>> = Default::default();
-    {
-        let asm = reassembler.clone();
-        let dc_ctrl = dc.clone();
-        let rtt = rtt_ewma.clone();
-        tasks.lock().push(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(100));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let (mut pf, mut pl, mut pb) = (0u64, 0u64, 0u64);
-            let mut n: u32 = 0;
-            loop {
-                tick.tick().await;
-                let now = now_ms();
-                let (need_kf, frames, lost, bytes, jitter) = {
-                    let mut r = asm.lock();
-                    r.poll(now);
-                    let kf = r.take_keyframe_request(now);
-                    (kf, r.frames, r.lost, r.bytes, r.jitter_ms())
-                };
-                if need_kf {
-                    let _ = dc_ctrl.send_text(ControlMsg::RequestKeyframe.to_json()).await;
-                }
-                n += 1;
-                if n % 2 != 0 {
-                    continue;
-                }
-                let feedback = ControlMsg::MediaFeedback {
-                    recv_fps: (frames - pf) as f32 / 0.2,
-                    lost_frames: (lost - pl) as u32,
-                    goodput_kbps: (bytes - pb) as f32 * 8.0 / 200.0,
-                    jitter_ms: jitter,
-                    rtt_ms: *rtt.lock() as f32,
-                };
-                pf = frames;
-                pl = lost;
-                pb = bytes;
-                if dc_ctrl.send_text(feedback.to_json()).await.is_err() {
-                    continue;
-                }
-            }
-        }));
-    }
-    {
-        let dc_ping = dc.clone();
-        tasks.lock().push(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                let msg = ControlMsg::Ping { t_ms: now_ms() };
-                // 通道 open 之前发送会失败：忽略，等下一轮
-                let _ = dc_ping.send_text(msg.to_json()).await;
-            }
-        }));
-    }
-
-    // ctrl：只处理只读端需要的最小集合
-    {
-        let sink_c = sink.clone();
-        let rtt = rtt_ewma.clone();
-        let asm = reassembler.clone();
-        let legacy_c = legacy.clone();
-        dc.on_message(Box::new(move |msg: DataChannelMessage| {
-            let sink2 = sink_c.clone();
-            let rtt2 = rtt.clone();
-            let asm2 = asm.clone();
-            let legacy2 = legacy_c.clone();
-            Box::pin(async move {
-                if msg.is_string {
-                    let Ok(s) = std::str::from_utf8(&msg.data) else {
-                        return;
-                    };
-                    let Some(m) = ControlMsg::from_json(s) else {
-                        return;
-                    };
-                    match m {
-                        ControlMsg::Pong { t_ms } => {
-                            let rtt = now_ms().saturating_sub(t_ms) as f64;
-                            let mut ewma = rtt2.lock();
-                            *ewma = if *ewma == 0.0 { rtt } else { *ewma * 0.8 + rtt * 0.2 };
-                        }
-                        ControlMsg::Log { level, msg } => {
-                            sink2(ViewerEvent::Status(format!("[{level}] {msg}")));
-                        }
-                        ControlMsg::Hello { proto, caps } => {
-                            info!("🤝 被控端能力: proto={proto} caps={caps:?}");
-                        }
-                        // viewer 不切屏、不同步剪贴板、不改画质
-                        _ => {}
-                    }
-                    return;
-                }
-                // 兼容：旧被控端把视频发在 screen 上
-                if crate::media::is_media_frame(&msg.data) {
-                    let (frame, ts) = {
-                        let mut g = asm2.lock();
-                        match g.feed(&msg.data, now_ms()) {
-                            Some(f) => (f, g.last_capture_ts_ms()),
-                            None => return,
-                        }
-                    };
-                    if let Some((key, data)) = split_key_prefix(frame) {
-                        sink2(ViewerEvent::Video { key, ts_ms: ts, data });
-                    }
-                } else {
-                    legacy2.lock().feed(&msg.data);
-                }
-            })
-        }));
-    }
-    {
-        let dc_c = dc.clone();
-        dc.on_open(Box::new(move || {
-            let dc_o = dc_c.clone();
-            Box::pin(async move {
-                // 声明只读意图 + audio-opus：被控端据此改用 Opus 发包（录制端只封装不转码）
-                let hello = ControlMsg::Hello {
-                    proto: 2,
-                    caps: vec![
-                        "media-dc".into(),
-                        "rtt-probe".into(),
-                        "feedback".into(),
-                        "audio-opus".into(),
-                        "viewer-ro".into(),
-                    ],
-                };
-                let _ = dc_o.send_text(hello.to_json()).await;
-                info!("🤝 已发送只读 Hello(proto=2, viewer-ro)");
-            })
-        }));
-    }
-
-    // 音频：原样交给录制端（AFOP / 裸 PCM 由它判断）
-    {
-        let sink_a = sink.clone();
-        dc_audio.on_message(Box::new(move |msg: DataChannelMessage| {
-            let sink2 = sink_a.clone();
-            Box::pin(async move {
-                if msg.is_string {
-                    return;
-                }
-                sink2(ViewerEvent::Audio(msg.data.to_vec()));
-            })
-        }));
-    }
-
-    let offer = pc.create_offer(None).await?;
-    start_trickle(&pc, out_tx.clone(), peer.clone());
-    pc.set_local_description(offer).await?;
-    let local = pc
-        .local_description()
-        .await
-        .ok_or_else(|| anyhow!("local_description 缺失"))?;
-    out_tx.send(WsMsg::Sdp {
-        to: peer.clone(),
-        data: local.sdp.clone().into_bytes(),
-        kind: SdpKind::Offer,
-        sig: Some(identity.sign(local.sdp.as_bytes())),
-    })?;
-    info!("📤 已发送只读 OFFER ({} bytes) -> {peer}", local.sdp.len());
-
-    Ok(Session::new(pc, tasks, false))
-}
+/// 被控端 → 服务端的 RBF1 二进制帧队列深度（条）。
+/// 链路卡住时推流器整帧丢弃，不阻塞采集、不无界占内存。
+const WS_MEDIA_QUEUE: usize = 64;
 
 // ============================================================
 // 被控端：信令主循环
@@ -2678,15 +2459,31 @@ async fn controlled_session(
 
     let (mut ws_sink, mut ws_stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMsg>();
+    // Web 查看端的媒体走二进制 WS 帧（RBF1），与 JSON 信令分两条队列；
+    // 二进制队列有界：链路卡住时由推流器整帧丢弃，不会无界堆积在内存里。
+    let (media_tx, mut media_rx) = mpsc::channel::<Vec<u8>>(WS_MEDIA_QUEUE);
+    // 保持 media_tx 至少有一个长期存活者，避免写线程因 None 提前退出
+    let _media_keepalive = media_tx.clone();
     tokio::spawn(async move {
-        while let Some(m) = out_rx.recv().await {
-            match serde_json::to_string(&m) {
-                Ok(j) => {
-                    if ws_sink.send(Message::Text(j.into())).await.is_err() {
+        loop {
+            tokio::select! {
+                m = out_rx.recv() => {
+                    let Some(m) = m else { break };
+                    match serde_json::to_string(&m) {
+                        Ok(j) => {
+                            if ws_sink.send(Message::Text(j.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => warn!("序列化出站消息失败: {e}"),
+                    }
+                }
+                b = media_rx.recv() => {
+                    let Some(b) = b else { break };
+                    if ws_sink.send(Message::Binary(b.into())).await.is_err() {
                         break;
                     }
                 }
-                Err(e) => warn!("序列化出站消息失败: {e}"),
             }
         }
     });
@@ -2712,6 +2509,10 @@ async fn controlled_session(
     let mut ka = tokio::time::interval(Duration::from_secs(15));
     let (closed_tx, mut closed_rx) =
         mpsc::unbounded_channel::<(String, RTCPeerConnectionState)>();
+    // Web 查看端（WebRTC 之外的第二条只读链路）：viewer 集合 + 单路 RBF1 推流
+    let mut web_viewers: std::collections::HashSet<String> = Default::default();
+    #[cfg(feature = "desktop")]
+    let mut web_push: Option<crate::webviewer::ViewerPush> = None;
 
     loop {
         tokio::select! {
@@ -2752,7 +2553,33 @@ async fn controlled_session(
                         // 只读标记按主控端记录，建立该路会话时生效
                         viewer_peers.insert(from.clone(), viewer);
                         if viewer {
-                            info!("👁️ {from} 是只读查看/录制端（viewer）：该路只发音视频");
+                            // 服务端契约 §8：viewer 走 WS 上的 RBF1 媒体帧，**不建 WebRTC、不等 SDP**。
+                            info!("👁️ {from} 是 Web 只读查看/录制端（RBF1）：不建 WebRTC，只推媒体");
+                            web_viewers.insert(from.clone());
+                            set_busy(true);
+                            #[cfg(feature = "desktop")]
+                            {
+                                if web_push.is_none() {
+                                    web_push = Some(crate::webviewer::spawn(
+                                        media_tx.clone(),
+                                        out_tx.clone(),
+                                        cfg.fps,
+                                    ));
+                                }
+                            }
+                            #[cfg(not(feature = "desktop"))]
+                            warn!("本构建不含采集管线（非 desktop），无法向 Web 查看端推流");
+                            // 回一条 hello（服务端下行白名单允许 hello），页面据此确认编码格式
+                            let hello = ControlMsg::Hello {
+                                proto: 2,
+                                caps: vec!["rbf1".into(), "annexb".into()],
+                            };
+                            let _ = out_tx.send(WsMsg::ViewerPayload {
+                                viewer: from.clone(),
+                                payload: hello.to_json(),
+                            });
+                            status(&sink, format!("Web 查看端 {from} 已接入（只读）"));
+                            continue;
                         }
                         // TOFU：首次接入固定主控端公钥；公钥变更 → 拒绝并拉黑
                         match identity::tofu_check(&tofu_path, &from, &peer_pubkey) {
@@ -2770,7 +2597,42 @@ async fn controlled_session(
                             Err(e) => warn!("TOFU 检查失败（继续）: {e}"),
                         }
                     }
-                    WsMsg::Turn { urls, username, credential, ttl } => {
+                    WsMsg::ViewerLeft { viewer, reason } => {
+                        web_viewers.remove(&viewer);
+                        info!(
+                            "👋 Web 查看端 {viewer} 断开（{reason}），剩余 {} 路",
+                            web_viewers.len()
+                        );
+                        if web_viewers.is_empty() {
+                            #[cfg(feature = "desktop")]
+                            if let Some(p) = web_push.take() {
+                                info!(
+                                    "🛑 已无 Web 查看端，停止 RBF1 推流（期间丢 {} 帧）",
+                                    p.frames_dropped()
+                                );
+                                p.stop();
+                            }
+                            if sessions.is_empty() {
+                                set_busy(false);
+                            }
+                        }
+                    }
+                    WsMsg::ViewerControl { viewer, payload, .. } => {
+                        // 服务端已做白名单；这里再兜一层（viewer_allows），并只处理链路级消息
+                        web_viewers.insert(viewer.clone());
+                        #[cfg(feature = "desktop")]
+                        if let Some(p) = &web_push {
+                            if let Some(reply) = crate::webviewer::handle_control(&p.stats, &payload) {
+                                let _ = out_tx.send(WsMsg::ViewerPayload {
+                                    viewer: viewer.clone(),
+                                    payload: reply.to_json(),
+                                });
+                            }
+                        }
+                        #[cfg(not(feature = "desktop"))]
+                        let _ = (&viewer, &payload);
+                    }
+WsMsg::Turn { urls, username, credential, ttl } => {
                         info!("🔐 收到 TURN 临时凭据（有效 {ttl}s）");
                         *TURN_CREDS.lock() = Some(TurnCreds { urls, username, credential });
                     }
@@ -3637,6 +3499,19 @@ mod tests {
         assert_eq!(p.attempt(), 1);
     }
 
+    #[test]
+    fn viewer_ticket_url_is_appended_and_encoded() {
+        // 浏览器只能走 query，本端与它保持同一条路径
+        assert_eq!(with_ticket("ws://h/ws", "abc123"), "ws://h/ws?ticket=abc123");
+        assert_eq!(
+            with_ticket("ws://h/ws?x=1", "ab+c/d"),
+            "ws://h/ws?x=1&ticket=ab%2Bc%2Fd"
+        );
+        // wss 同样只是字符串拼接
+        assert_eq!(with_ticket("wss://h/ws", "f"), "wss://h/ws?ticket=f");
+    }
+
+    #[cfg(feature = "desktop")]
     #[test]
     fn viewer_frame_key_prefix_is_split() {
         assert_eq!(

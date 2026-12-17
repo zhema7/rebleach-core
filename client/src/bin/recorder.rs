@@ -1,12 +1,13 @@
 // rebleach-recorder：只读录制端（Phase 2 的第三个控制端）
 //
 // 行为：
-// - 以 controller 身份注册，凭 `--ticket`（服务端签发的 `mode:"record"` ticket）接入；
-//   服务端把这次连接标注为 viewer，被控端据此只发音视频、拒绝一切输入/控制。
-// - 只创建 screen/media/audio 三条 DataChannel：**物理上不存在输入注入路径**。
+// - 用 `--ticket`（服务端签发的 `mode:"record"` 一次性票据）升级 `/ws?ticket=…`；
+//   被控端收到 `Incoming{viewer:true}` 后只在 WS 上推 RBF1 媒体帧，**不建 WebRTC**。
+// - 本端没有任何输入/控制消息的发送路径（上行只有 hello/ping/request_keyframe）。
+// - 断线重连：票据一次性，一旦进入过会话就必须重新拉票，因此断开后本端封段退出。
 // - 视频 H.264 直接封 MP4（不转码），音频按协商格式写 Ogg Opus / WAV，支持分段。
 // - 录制在独立线程：磁盘慢/写失败只丢帧并计数，不影响主会话；
-//   断线按 2/4/8/16/30/60s 退避重连，重连后从下一个关键帧续录新分段。
+//   （建立连接阶段的瞬时错误仍按 2/4/8/16/30/60s 退避重试。）
 //
 // 用法：
 //   rebleach-recorder --server ws://127.0.0.1:8088/ws --target 123456 \
@@ -61,7 +62,7 @@ fn print_help() {
          参数：\n\
            --server <ws://...>       信令服务器（默认 ws://127.0.0.1:8088/ws）\n\
            --target <device-id>      被控端设备 ID（必填）\n\
-           --ticket <token>          服务端签发的 mode:record ticket（随 Connect.auth 上报）\n\
+           --ticket <token>          服务端签发的 mode:record 一次性票据（?ticket= 升级 /ws）\n\
            --out <dir>               录制输出目录（默认 ./recordings）\n\
            --segment-secs <n>        单段最长秒数，0=不按时间切（默认 300）\n\
            --segment-mb <n>          单段最大 MB，0=2GiB 上限（默认 0）\n\
@@ -208,7 +209,8 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async move {
-        let task = tokio::spawn(async move { session::run_viewer(cfg, sink).await });
+        // record 模式不解码，不回填 MediaFeedback（服务端也会拒绝该消息）
+        let task = tokio::spawn(async move { session::run_viewer_with(cfg, sink, false).await });
         tokio::select! {
             joined = task => {
                 match joined {

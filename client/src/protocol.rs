@@ -35,6 +35,29 @@ pub enum WsMsg {
         #[serde(default)]
         viewer: bool,
     },
+    /// 服务端 → 被控端：某个 Web 只读查看端发来的控制/反馈消息。
+    ///
+    /// `payload` 是 ControlMsg 的 JSON 原文（服务端已在转发层做过白名单，
+    /// 只会是 `hello` / `ping` / `request_keyframe` / `media_feedback`）。
+    ViewerControl {
+        viewer: String,
+        session_id: String,
+        payload: String,
+    },
+    /// 被控端 → 服务端：转发给 Web 查看端的 ControlMsg JSON。
+    ///
+    /// `viewer` 为空表示推给该设备当前所有 viewer（服务端按 `t` 再做一次白名单）。
+    ViewerPayload {
+        #[serde(default)]
+        viewer: String,
+        payload: String,
+    },
+    /// 服务端 → 被控端：某个 viewer 已断开（最后一个断开时可停编码）。
+    ViewerLeft {
+        viewer: String,
+        #[serde(default)]
+        reason: String,
+    },
     /// 注册成功后下发的 TURN 临时凭据（TURN REST）
     Turn {
         urls: Vec<String>,
@@ -687,6 +710,52 @@ mod tests {
         };
         let json = serde_json::to_string(&m).unwrap();
         assert!(json.contains("\"viewer\":true"), "viewer 字段必须出现在 JSON 中: {json}");
+    }
+
+    #[test]
+    fn viewer_ws_messages_match_server_contract() {
+        // 服务端 → 被控端：viewer 的控制消息（payload 是 ControlMsg JSON 原文）
+        let ctl = r#"{"type":"viewer_control","viewer":"v1a2b3c4d5e6f","session_id":"s1","payload":"{\"t\":\"ping\",\"t_ms\":7}"}"#;
+        match serde_json::from_str::<WsMsg>(ctl).expect("viewer_control 应可解析") {
+            WsMsg::ViewerControl {
+                viewer,
+                session_id,
+                payload,
+            } => {
+                assert_eq!(viewer, "v1a2b3c4d5e6f");
+                assert_eq!(session_id, "s1");
+                assert!(matches!(
+                    serde_json::from_str::<ControlMsg>(&payload).unwrap(),
+                    ControlMsg::Ping { t_ms: 7 }
+                ));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        // 被控端 → 服务端：viewer=空表示广播给所有 viewer
+        let p = WsMsg::ViewerPayload {
+            viewer: String::new(),
+            payload: r#"{"t":"stats","fps":30.0,"kbps":1500.0,"buffered":0}"#.into(),
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"viewer_payload","viewer":"","payload":"{\"t\":\"stats\",\"fps\":30.0,\"kbps\":1500.0,\"buffered\":0}"}"#
+        );
+        // 服务端省略 viewer 字段时也要能解析
+        let no_viewer = r#"{"type":"viewer_payload","payload":"{\"t\":\"pong\"}"}"#;
+        match serde_json::from_str::<WsMsg>(no_viewer).expect("缺省 viewer 应可解析") {
+            WsMsg::ViewerPayload { viewer, .. } => assert!(viewer.is_empty()),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        // viewer 断开
+        let left = r#"{"type":"viewer_left","viewer":"v1","reason":"closed"}"#;
+        match serde_json::from_str::<WsMsg>(left).expect("viewer_left 应可解析") {
+            WsMsg::ViewerLeft { viewer, reason } => {
+                assert_eq!(viewer, "v1");
+                assert_eq!(reason, "closed");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 
     #[test]
