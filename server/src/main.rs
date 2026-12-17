@@ -139,6 +139,28 @@ enum WsMsg {
     Incoming {
         from: String,
         peer_pubkey: String,
+        /// true = 该 from 是 Web 只读查看端（viewer/recorder），不是 WebRTC 主控端。
+        /// 旧 Agent 反序列化时忽略该字段，行为不变。
+        #[serde(default)]
+        viewer: bool,
+    },
+    /// 服务端 → 被控端：某 viewer 发来的控制/反馈消息（payload 为 ControlMsg JSON 原文）
+    ViewerControl {
+        viewer: String,
+        session_id: String,
+        payload: String,
+    },
+    /// 被控端 → 服务端：把一条 ControlMsg JSON 转发给 viewer
+    /// `viewer` 为空表示推给该设备当前所有 viewer
+    ViewerPayload {
+        #[serde(default)]
+        viewer: String,
+        payload: String,
+    },
+    /// 服务端 → 被控端：viewer 连接已断开（Agent 可据此停止编码）
+    ViewerLeft {
+        viewer: String,
+        reason: String,
     },
     /// SDP offer/answer：两端互发，服务器只做 relay + policy 校验
     Sdp {
@@ -278,6 +300,42 @@ struct ClientSlot {
 
 type ClientMap = RwLock<HashMap<String, Arc<ClientSlot>>>;
 
+/// 服务端 → viewer 的下行帧：媒体走二进制，控制走文本 JSON
+#[derive(Debug)]
+enum DownFrame {
+    Json(String),
+    Media(Vec<u8>),
+}
+
+/// 一个已通过票据校验的 Web 查看端连接（会话/租户等元数据留在 ViewerCtx 里，
+/// 注册表只保留扇出必需的 id 与出站队列）
+#[derive(Debug)]
+struct ViewerSlot {
+    id: String,
+    tx: mpsc::Sender<DownFrame>,
+}
+
+impl ViewerSlot {
+    /// 只投递不阻塞：viewer 消费过慢就丢帧并计数（媒体可丢，信令不可阻塞）
+    fn push(&self, state: &AppState, frame: DownFrame) -> bool {
+        match self.tx.try_send(frame) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                state
+                    .rt
+                    .counters
+                    .media_frames_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
+/// viewer 注册表：device_id → (viewer_id → slot)。媒体以设备为粒度扇出。
+type ViewerMap = RwLock<HashMap<String, HashMap<String, Arc<ViewerSlot>>>>;
+
 // ============================================================
 // 运行时：限额、计数器、在线状态缓存
 // ============================================================
@@ -304,6 +362,16 @@ struct Counters {
     ai_audit_accepted: AtomicU64,
     ai_audit_duplicates: AtomicU64,
     ai_audit_rejected: AtomicU64,
+    /// viewer 票据校验失败（无效/一次性已用/过期/会话已结束/设备离线）
+    viewer_ticket_rejected: AtomicU64,
+    /// viewer 已注册（成功建立只读会话）
+    viewer_joined: AtomicU64,
+    /// viewer 越权消息被转发层拒绝（input/control/二进制上行等）
+    viewer_messages_blocked: AtomicU64,
+    /// 已向 viewer 扇出的媒体帧数
+    media_frames_forwarded: AtomicU64,
+    /// viewer 出站队列满而丢弃的帧数
+    media_frames_dropped: AtomicU64,
 }
 
 /// 待落库的在线状态：心跳只改内存，后台任务批量提交（一次事务一次 fsync）
@@ -357,6 +425,8 @@ impl Runtime {
 struct AppState {
     db: Arc<Mutex<Connection>>,
     clients: Arc<ClientMap>,
+    /// Web viewer/recorder 注册表（按设备扇出媒体）
+    viewers: Arc<ViewerMap>,
     admin: Arc<(String, String)>,
     packages_dir: Arc<String>,
     /// (TURN 地址, static-auth-secret, 有效期秒)；secret 为空表示不下发
@@ -594,7 +664,8 @@ fn db_init(conn: &Connection) -> Result<()> {
             subject TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             expires_at INTEGER NOT NULL,
-            consumed_at INTEGER
+            consumed_at INTEGER,
+            mode TEXT NOT NULL DEFAULT 'view'
         );
         CREATE INDEX IF NOT EXISTS idx_session_tickets_session
             ON session_tickets(session_id);
@@ -632,6 +703,8 @@ fn db_init(conn: &Connection) -> Result<()> {
     }
     ensure_column(conn, "devices", "tenant_id", "TEXT NOT NULL DEFAULT 'default'")?;
     ensure_column(conn, "devices", "fleet_id", "INTEGER")?;
+    // Phase 2：票据用途（view / record）。旧票据一律按 view 处理。
+    ensure_column(conn, "session_tickets", "mode", "TEXT NOT NULL DEFAULT 'view'")?;
     for table in [
         "grants",
         "audit",
@@ -934,7 +1007,6 @@ fn resolve_policy(
 
 /// 已落库的会话票据（明文不落库，只能由签发方持有）
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // 供 Phase 2 的 Connect 票据校验接入
 struct TicketRecord {
     session_id: String,
     tenant_id: String,
@@ -942,6 +1014,35 @@ struct TicketRecord {
     subject: String,
     expires_at: i64,
     consumed_at: Option<i64>,
+    mode: TicketMode,
+}
+
+/// 票据用途：view = 只读查看，record = 只读录制（两者都不允许上行输入）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TicketMode {
+    View,
+    Record,
+}
+
+impl TicketMode {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "view" => Some(Self::View),
+            "record" => Some(Self::Record),
+            _ => None,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Record => "record",
+        }
+    }
+    /// record 端不出图、不做 AIMD，只保留链路心跳；view 端可回填 MediaFeedback
+    fn allows_feedback(self) -> bool {
+        matches!(self, Self::View)
+    }
 }
 
 fn issue_session_ticket(
@@ -951,6 +1052,7 @@ fn issue_session_ticket(
     device_id: &str,
     subject: &str,
     ttl_secs: i64,
+    mode: TicketMode,
 ) -> rusqlite::Result<(String, i64)> {
     let token = random_hex(32);
     let hash = sha256_hex(&token);
@@ -958,23 +1060,32 @@ fn issue_session_ticket(
     let expires_at = now + ttl_secs.max(1);
     conn.execute(
         "INSERT INTO session_tickets(token_hash, session_id, tenant_id, device_id, subject,
-            created_at, expires_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        rusqlite::params![hash, session_id, tenant_id, device_id, subject, now, expires_at],
+            created_at, expires_at, mode)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        rusqlite::params![
+            hash,
+            session_id,
+            tenant_id,
+            device_id,
+            subject,
+            now,
+            expires_at,
+            mode.as_str()
+        ],
     )?;
     Ok((token, expires_at))
 }
 
 /// 只校验不消费：区分 not_found / consumed / expired
-#[allow(dead_code)] // 供 Phase 2 的 Connect 票据校验接入
 fn verify_session_ticket(conn: &Connection, token: &str) -> Result<TicketRecord, &'static str> {
     let hash = sha256_hex(token);
     let rec = conn
         .query_row(
-            "SELECT session_id, tenant_id, device_id, subject, expires_at, consumed_at
+            "SELECT session_id, tenant_id, device_id, subject, expires_at, consumed_at, mode
              FROM session_tickets WHERE token_hash=?1",
             rusqlite::params![hash],
             |r| {
+                let mode: String = r.get(6)?;
                 Ok(TicketRecord {
                     session_id: r.get(0)?,
                     tenant_id: r.get(1)?,
@@ -982,6 +1093,7 @@ fn verify_session_ticket(conn: &Connection, token: &str) -> Result<TicketRecord,
                     subject: r.get(3)?,
                     expires_at: r.get(4)?,
                     consumed_at: r.get(5)?,
+                    mode: TicketMode::parse(&mode).unwrap_or(TicketMode::View),
                 })
             },
         )
@@ -995,22 +1107,10 @@ fn verify_session_ticket(conn: &Connection, token: &str) -> Result<TicketRecord,
     Ok(rec)
 }
 
-/// 一次性消费：票据必须绑定同一 tenant/session/subject，且未过期、未消费。
-/// 供后续 Connect 流程接入使用（Phase 1 不强制旧客户端走票据）。
-#[allow(dead_code)] // 供 Phase 2 的 Connect 票据校验接入
-fn consume_session_ticket(
-    conn: &Connection,
-    token: &str,
-    session_id: &str,
-    tenant_id: &str,
-    subject: &str,
-) -> Result<TicketRecord, &'static str> {
+/// 原子消费（不改调用方的绑定校验）：并发下只有一次 UPDATE 能命中
+fn consume_ticket_once(conn: &Connection, token: &str) -> Result<TicketRecord, &'static str> {
     let rec = verify_session_ticket(conn, token)?;
-    if rec.session_id != session_id || rec.tenant_id != tenant_id || rec.subject != subject {
-        return Err("mismatched");
-    }
     let now = now_epoch() as i64;
-    // 原子置位：并发下只有一次 UPDATE 能命中
     let n = conn
         .execute(
             "UPDATE session_tickets SET consumed_at=?1
@@ -1022,6 +1122,42 @@ fn consume_session_ticket(
         return Err("expired");
     }
     Ok(rec)
+}
+
+/// Web viewer 建连时消费票据：除一次性/过期外，还要求会话仍 active 且租户、设备对齐
+/// （票据里已绑定 tenant/device/subject，这里再与会话行交叉校验，防止会话被改绑）。
+fn consume_viewer_ticket(conn: &Connection, token: &str) -> Result<TicketRecord, &'static str> {
+    let rec = verify_session_ticket(conn, token)?;
+    let (tenant, device, state): (String, String, String) = conn
+        .query_row(
+            "SELECT tenant_id, device_id, state FROM sessions WHERE id=?1",
+            rusqlite::params![&rec.session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| "session_not_found")?;
+    if tenant != rec.tenant_id || device != rec.device_id {
+        return Err("mismatched");
+    }
+    if state != "active" {
+        return Err("session_ended");
+    }
+    consume_ticket_once(conn, token)
+}
+
+/// 一次性消费：票据必须绑定同一 tenant/session/subject，且未过期、未消费。
+#[cfg(test)]
+fn consume_session_ticket(
+    conn: &Connection,
+    token: &str,
+    session_id: &str,
+    tenant_id: &str,
+    subject: &str,
+) -> Result<TicketRecord, &'static str> {
+    let rec = verify_session_ticket(conn, token)?;
+    if rec.session_id != session_id || rec.tenant_id != tenant_id || rec.subject != subject {
+        return Err("mismatched");
+    }
+    consume_ticket_once(conn, token)
 }
 
 /// 心跳：只更新内存中的待落库状态，由后台任务批量提交（见 `flush_presence`）。
@@ -1420,9 +1556,29 @@ impl Drop for ConnGuard {
     }
 }
 
+/// `/ws` 的查询参数：浏览器无法给 WebSocket 设置 Authorization 头，
+/// 因此额外支持 `?ticket=<ticket>`（票据 30s 一次性，风险有界；见协议文档）。
+#[derive(Debug, Default, Deserialize)]
+struct WsQuery {
+    #[serde(default)]
+    ticket: Option<String>,
+}
+
+/// 已通过票据校验、等待升级的 viewer 上下文
+#[derive(Debug, Clone)]
+struct ViewerCtx {
+    id: String,
+    session_id: String,
+    tenant_id: String,
+    device_id: String,
+    subject: String,
+    mode: TicketMode,
+}
+
 async fn ws_upgrade(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    Query(q): Query<WsQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     // 连接数上限：先占位再判断，避免并发下超卖
@@ -1437,18 +1593,36 @@ async fn ws_upgrade(
         );
         return (StatusCode::SERVICE_UNAVAILABLE, "connection limit reached").into_response();
     }
-    rt.counters.ws_accepted.fetch_add(1, Ordering::Relaxed);
     let guard = ConnGuard(rt.active_conns.clone());
 
     // Caddy 在前面反代，真实公网 IP 在 X-Forwarded-For 首个地址
-    let peer_ip = headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|v| v.trim().to_string())
-        .unwrap_or_default();
+    let peer_ip = client_ip(&headers);
     let max_frame = rt.limits.ws_max_frame;
+
+    // 带 Bearer / ?ticket= 的是 Web 只读查看端；旧 Agent/主控端从不带这些，路径不变
+    let ticket = bearer_token(&headers)
+        .map(|s| s.to_string())
+        .or_else(|| q.ticket.clone())
+        .filter(|t| !t.trim().is_empty());
+    if let Some(ticket) = ticket {
+        let ctx = match prepare_viewer(&state, ticket.trim(), &peer_ip).await {
+            Ok(c) => c,
+            // guard 在此 drop，连接名额归还
+            Err((code, msg)) => return (code, msg).into_response(),
+        };
+        rt.counters.ws_accepted.fetch_add(1, Ordering::Relaxed);
+        return upgrade
+            .max_message_size(max_frame)
+            .max_frame_size(max_frame)
+            .on_upgrade(move |socket| async move {
+                let _guard = guard;
+                if let Err(e) = handle_viewer_socket(socket, state, ctx, peer_ip).await {
+                    error!("viewer ws error: {e}");
+                }
+            });
+    }
+
+    rt.counters.ws_accepted.fetch_add(1, Ordering::Relaxed);
     upgrade
         .max_message_size(max_frame)
         .max_frame_size(max_frame)
@@ -1458,6 +1632,299 @@ async fn ws_upgrade(
                 error!("ws error: {e}");
             }
         })
+}
+
+/// 票据 → viewer 上下文。顺序刻意做成「先校验、再判在线、最后消费」：
+/// 设备离线时不消费票据，客户端可在 30s TTL 内重试。
+async fn prepare_viewer(
+    state: &AppState,
+    ticket: &str,
+    peer_ip: &str,
+) -> Result<ViewerCtx, (StatusCode, String)> {
+    let tk = ticket.to_string();
+    let rec = db_op(state, move |conn| verify_session_ticket(conn, &tk)).await;
+    let rec = match rec {
+        Ok(r) => r,
+        Err(reason) => {
+            state
+                .rt
+                .counters
+                .viewer_ticket_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            warn!("viewer 票据被拒绝：{reason} ip={peer_ip}");
+            return Err((StatusCode::UNAUTHORIZED, "invalid ticket".into()));
+        }
+    };
+    if !state.clients.read().contains_key(&rec.device_id) {
+        state
+            .rt
+            .counters
+            .viewer_ticket_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        warn!(
+            "viewer 连接被拒绝：被控端 {} 不在线（session={}）",
+            rec.device_id, rec.session_id
+        );
+        return Err((StatusCode::CONFLICT, "agent offline".into()));
+    }
+    let tk2 = ticket.to_string();
+    let consumed = db_op(state, move |conn| consume_viewer_ticket(conn, &tk2)).await;
+    let rec = match consumed {
+        Ok(r) => r,
+        Err(reason) => {
+            state
+                .rt
+                .counters
+                .viewer_ticket_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            warn!("viewer 票据消费失败：{reason} session={}", rec.session_id);
+            return Err((StatusCode::UNAUTHORIZED, "invalid ticket".into()));
+        }
+    };
+    let viewer_id = format!("v{}", random_hex(6));
+    audit_in(
+        state,
+        Some(&rec.tenant_id),
+        "viewer_join",
+        &rec.subject,
+        &rec.device_id,
+        &format!(
+            "session={} mode={} viewer={viewer_id} ip={peer_ip}",
+            rec.session_id,
+            rec.mode.as_str()
+        ),
+    )
+    .await;
+    Ok(ViewerCtx {
+        id: viewer_id,
+        session_id: rec.session_id,
+        tenant_id: rec.tenant_id,
+        device_id: rec.device_id,
+        subject: rec.subject,
+        mode: rec.mode,
+    })
+}
+
+/// viewer 只读会话：只下行媒体/控制，上行仅白名单 ctrl 消息
+async fn handle_viewer_socket(
+    mut socket: axum::extract::ws::WebSocket,
+    state: AppState,
+    ctx: ViewerCtx,
+    _peer_ip: String,
+) -> Result<()> {
+    use axum::extract::ws::Message as WsFrame;
+
+    // 媒体帧比信令大且密，出站队列给 4 倍余量；满则丢帧，绝不阻塞其他连接
+    let (tx, mut rx) = mpsc::channel::<DownFrame>(state.rt.limits.ws_queue.max(1) * 4);
+    let slot = Arc::new(ViewerSlot {
+        id: ctx.id.clone(),
+        tx: tx.clone(),
+    });
+    state
+        .viewers
+        .write()
+        .entry(ctx.device_id.clone())
+        .or_default()
+        .insert(ctx.id.clone(), slot.clone());
+    state
+        .rt
+        .counters
+        .viewer_joined
+        .fetch_add(1, Ordering::Relaxed);
+
+    // 告知 Agent：只读查看端加入（Incoming.viewer=true，旧 Agent 忽略该字段）
+    let agent = state.clients.read().get(&ctx.device_id).cloned();
+    let agent_online = agent
+        .as_ref()
+        .map(|a| {
+            push_msg(
+                &state,
+                a,
+                WsMsg::Incoming {
+                    from: ctx.id.clone(),
+                    peer_pubkey: String::new(),
+                    viewer: true,
+                },
+            )
+        })
+        .unwrap_or(false);
+
+    // 握手回执：页面据此显示「已连接，等待首帧」
+    let ack = serde_json::json!({
+        "type": "viewer_joined",
+        "viewer": ctx.id,
+        "session_id": ctx.session_id,
+        "device_id": ctx.device_id,
+        "mode": ctx.mode.as_str(),
+        "agent_online": agent_online,
+    })
+    .to_string();
+    let _ = tx.try_send(DownFrame::Json(ack));
+
+    loop {
+        tokio::select! {
+            frame = socket.recv() => {
+                let frame = match frame {
+                    Some(Ok(f)) => f,
+                    None | Some(Err(_)) => break,
+                };
+                match frame {
+                    WsFrame::Text(t) => handle_viewer_text(&state, &ctx, t.as_str()).await,
+                    // 上行媒体（浏览器 WebCodecs 只解码不编码）一律拒绝
+                    WsFrame::Binary(_) => {
+                        state
+                            .rt
+                            .counters
+                            .viewer_messages_blocked
+                            .fetch_add(1, Ordering::Relaxed);
+                        warn!("viewer {} 上行二进制帧被拒绝", ctx.id);
+                    }
+                    WsFrame::Close(_) => break,
+                    _ => {}
+                }
+            }
+            out = rx.recv() => {
+                let Some(out) = out else { break };
+                let frame = match out {
+                    DownFrame::Json(s) => WsFrame::Text(s.into()),
+                    DownFrame::Media(b) => WsFrame::Binary(b.into()),
+                };
+                if socket.send(frame).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 注销 + 通知 Agent，避免被控端一直按「有人看」编码
+    {
+        let mut map = state.viewers.write();
+        let empty = match map.get_mut(&ctx.device_id) {
+            Some(m) => {
+                m.remove(&ctx.id);
+                m.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            map.remove(&ctx.device_id);
+        }
+    }
+    if let Some(a) = agent {
+        push_msg(
+            &state,
+            &a,
+            WsMsg::ViewerLeft {
+                viewer: ctx.id.clone(),
+                reason: "closed".into(),
+            },
+        );
+    }
+    audit_in(
+        &state,
+        Some(&ctx.tenant_id),
+        "viewer_leave",
+        &ctx.subject,
+        &ctx.device_id,
+        &format!("session={} viewer={}", ctx.session_id, ctx.id),
+    )
+    .await;
+    info!("viewer {} 断开（session={}）", ctx.id, ctx.session_id);
+    Ok(())
+}
+
+/// 转发层白名单：viewer 只能发链路级 ctrl 消息，input/control 一律拒绝
+fn viewer_msg_allowed(mode: TicketMode, tag: &str) -> bool {
+    match tag {
+        "hello" | "ping" | "request_keyframe" => true,
+        // 录制端不解码，不参与 AIMD；回填 feedback 会造成拥塞判断失真
+        "media_feedback" => mode.allows_feedback(),
+        _ => false,
+    }
+}
+
+/// Agent → viewer 的控制消息白名单（viewer 只收视频/音频与必要 ctrl 心跳）
+const AGENT_TO_VIEWER_ALLOWED: &[&str] = &[
+    "stats",
+    "pong",
+    "hello",
+    "monitors",
+    "log",
+    "driver_status",
+];
+
+fn agent_payload_allowed(payload: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return false;
+    };
+    if let Some(t) = v.get("t").and_then(|x| x.as_str()) {
+        return AGENT_TO_VIEWER_ALLOWED.contains(&t);
+    }
+    // 页面初始化用的媒体参数（采样率/声道/编码器），非 ControlMsg
+    matches!(v.get("type").and_then(|x| x.as_str()), Some("media_config"))
+}
+
+async fn handle_viewer_text(state: &AppState, ctx: &ViewerCtx, text: &str) {
+    let tag = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("t").and_then(|x| x.as_str()).map(|s| s.to_string()));
+    let Some(tag) = tag else {
+        state
+            .rt
+            .counters
+            .viewer_messages_blocked
+            .fetch_add(1, Ordering::Relaxed);
+        warn!("viewer {} 消息缺少 t 字段，已拒绝", ctx.id);
+        return;
+    };
+    if !viewer_msg_allowed(ctx.mode, &tag) {
+        state
+            .rt
+            .counters
+            .viewer_messages_blocked
+            .fetch_add(1, Ordering::Relaxed);
+        warn!("viewer {} 越权消息已拒绝：t={tag}", ctx.id);
+        return;
+    }
+    if let Some(agent) = state.clients.read().get(&ctx.device_id).cloned() {
+        push_msg(
+            state,
+            &agent,
+            WsMsg::ViewerControl {
+                viewer: ctx.id.clone(),
+                session_id: ctx.session_id.clone(),
+                payload: text.to_string(),
+            },
+        );
+    }
+}
+
+/// RBF1 媒体帧最小长度：magic(4)+kind(1)+flags(1)+seq(4)+ts(8)+w(2)+h(2)
+const MEDIA_HEADER_LEN: usize = 22;
+
+/// 被控端 → 服务端 → 所有 viewer 的媒体扇出（服务端不解析 H.264，只按设备路由）
+fn forward_media(state: &AppState, device_id: &str, bytes: Vec<u8>) {
+    if bytes.len() < MEDIA_HEADER_LEN || bytes[4] > 1 {
+        warn!("媒体帧格式非法（设备 {device_id}，{} 字节），已丢弃", bytes.len());
+        return;
+    }
+    let viewers = state.viewers.read();
+    let Some(map) = viewers.get(device_id) else {
+        return;
+    };
+    let mut sent = 0u64;
+    for slot in map.values() {
+        if slot.push(state, DownFrame::Media(bytes.clone())) {
+            sent += 1;
+        }
+    }
+    if sent > 0 {
+        state
+            .rt
+            .counters
+            .media_frames_forwarded
+            .fetch_add(sent, Ordering::Relaxed);
+    }
 }
 
 async fn handle_socket(
@@ -1486,6 +1953,15 @@ async fn handle_socket(
                     WsFrame::Text(t) => t.as_bytes().to_vec(),
                     _ => continue,
                 };
+                // 媒体帧（magic "RBF1"）走独立扇出路径，不参与信令 JSON 解析。
+                // 未注册的连接没有设备 ID，直接丢弃。
+                if bytes.len() >= 4 && bytes.starts_with(b"RBF1") {
+                    match device_id.lock().clone() {
+                        Some(id) => forward_media(&state, &id, bytes),
+                        None => warn!("未注册连接发送媒体帧，已丢弃"),
+                    }
+                    continue;
+                }
                 let msg: WsMsg = match serde_json::from_slice(&bytes) {
                     Ok(m) => m,
                     Err(_) => {
@@ -1707,11 +2183,13 @@ async fn handle_incoming_msg(
                 WsMsg::Incoming {
                     from: from.clone(),
                     peer_pubkey: from_pubkey,
+                    viewer: false,
                 },
             );
             let _ = tx_back.try_send(WsMsg::Incoming {
                 from: target.clone(),
                 peer_pubkey: slot.pubkey.clone(),
+                viewer: false,
             });
             // 授权窗校验已通过，此刻才为本会话签发 TURN 临时凭据（两端都要，谁打洞失败谁用）
             if let Some(creds) = state.turn_credentials() {
@@ -1866,6 +2344,27 @@ async fn handle_incoming_msg(
             }
         }
         WsMsg::Evict { .. } | WsMsg::Error { .. } => {}
+        // 被控端 → server：把控制/统计消息转发给（指定或全部）viewer。
+        // 服务端只做白名单过滤与扇出，不解析媒体内容。
+        WsMsg::ViewerPayload { viewer, payload } => {
+            let Some(me) = device_id.lock().clone() else {
+                return;
+            };
+            if payload.len() > 64 * 1024 || !agent_payload_allowed(&payload) {
+                warn!("被控端 {me} 的 viewer 下行消息被拒（超长或不在白名单）");
+                return;
+            }
+            let viewers = state.viewers.read();
+            let Some(map) = viewers.get(&me) else { return };
+            for slot in map.values() {
+                if viewer.is_empty() || slot.id == viewer {
+                    slot.push(state, DownFrame::Json(payload.clone()));
+                }
+            }
+        }
+        // 服务端 → 被控端：viewer 已离开。Agent 可据此停编码或释放资源，
+        // 旧 Agent 反序列化失败会忽略，不影响既有链路。
+        WsMsg::ViewerLeft { .. } => {}
         other => {
             warn!("unhandled ws msg: {other:?}");
         }
@@ -2173,6 +2672,11 @@ async fn api_status(
                 "ai_audit_accepted": n(&c.ai_audit_accepted),
                 "ai_audit_duplicates": n(&c.ai_audit_duplicates),
                 "ai_audit_rejected": n(&c.ai_audit_rejected),
+                "viewer_ticket_rejected": n(&c.viewer_ticket_rejected),
+                "viewer_joined": n(&c.viewer_joined),
+                "viewer_messages_blocked": n(&c.viewer_messages_blocked),
+                "media_frames_forwarded": n(&c.media_frames_forwarded),
+                "media_frames_dropped": n(&c.media_frames_dropped),
             },
         }
     }))
@@ -4329,15 +4833,40 @@ async fn api_session_end(
     ok_json(serde_json::json!({"ok": true, "id": id, "state": "ended", "ended_at": now}))
 }
 
-/// 签发一次性票据：30s TTL，绑定 tenant/session/device/subject，明文只返回一次
+/// 票据签发请求体：`{ "mode": "view" | "record" }`，可省略（默认 view）
+#[derive(Debug, Default, Deserialize)]
+struct TicketRequest {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+/// 签发一次性票据：30s TTL，绑定 tenant/session/device/subject，明文只返回一次。
+/// body 可选（旧调用方直接 POST 空体），mode 默认 view。
 async fn api_session_ticket(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(r) = require_scope(&auth, "sessions:control") {
         return r;
     }
+    // 空体 / 非法 JSON 都按默认 view 处理，保证旧客户端零改动
+    let mode = if body.is_empty() {
+        TicketMode::View
+    } else {
+        match serde_json::from_slice::<TicketRequest>(&body) {
+            Ok(req) => match req.mode.as_deref() {
+                None => TicketMode::View,
+                Some(m) => match TicketMode::parse(m) {
+                    Some(m) => m,
+                    None => return bad("mode 只支持 view / record"),
+                },
+            },
+            Err(_) => return bad("请求体必须是 JSON：{\"mode\":\"view|record\"}"),
+        }
+    };
     let tenant = auth.tenant_id.clone();
     let subject = auth.subject.clone();
     let id_c = id.clone();
@@ -4360,6 +4889,7 @@ async fn api_session_ticket(
                 &sess.0,
                 &subject,
                 SESSION_TICKET_TTL_SECS,
+                mode,
             )
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             Ok((token, expires_at, sess.0))
@@ -4375,9 +4905,13 @@ async fn api_session_ticket(
         "session_ticket",
         &auth.subject,
         &device_id,
-        &format!("session={id} ttl={SESSION_TICKET_TTL_SECS}s"),
+        &format!(
+            "session={id} mode={} ttl={SESSION_TICKET_TTL_SECS}s",
+            mode.as_str()
+        ),
     )
     .await;
+    let ws_url = public_bases(&state, &headers).1;
     ok_json(serde_json::json!({
         "ok": true,
         "ticket": ticket,
@@ -4385,8 +4919,10 @@ async fn api_session_ticket(
         "device_id": device_id,
         "tenant_id": auth.tenant_id,
         "subject": auth.subject,
+        "mode": mode.as_str(),
         "ttl_secs": SESSION_TICKET_TTL_SECS,
         "expires_at": expires_at,
+        "ws_url": ws_url,
     }))
 }
 
@@ -4587,6 +5123,8 @@ admin_page!(page_grants, "../web/grants.html");
 admin_page!(page_packages, "../web/packages.html");
 admin_page!(page_audit, "../web/audit.html");
 admin_page!(page_access, "../web/access.html");
+// Web 只读查看端：页面本身不含机密（凭据是一次性票据），因此不加 Basic 鉴权
+admin_page!(page_viewer, "../web/viewer.html");
 
 // ============================================================
 // 统一鉴权中间件（保护 /api/v1/* 与 /admin/*）
@@ -4774,6 +5312,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
         clients: Arc::new(RwLock::new(HashMap::new())),
+        viewers: Arc::new(RwLock::new(HashMap::new())),
         admin: Arc::new((cli.admin_user, cli.admin_pass)),
         packages_dir: Arc::new(cli.packages_dir),
         turn: Arc::new((cli.turn_url, cli.turn_secret, cli.turn_ttl)),
@@ -5017,6 +5556,8 @@ fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/ws", get(ws_upgrade))
         .route("/health", get(health))
+        // Web 只读查看端（凭据为 URL/Bearer 里的一次性票据，页面本身公开）
+        .route("/viewer", get(page_viewer))
         // 一键安装与设备公钥拉取：公开访问（令牌/设备签名自校验）
         .route("/bootstrap/install.ps1", get(bootstrap_install_ps1))
         .route("/bootstrap/claim", post(bootstrap_claim))
@@ -5067,6 +5608,7 @@ mod tests {
         AppState {
             db: Arc::new(Mutex::new(conn)),
             clients: Arc::new(RwLock::new(HashMap::new())),
+            viewers: Arc::new(RwLock::new(HashMap::new())),
             admin: Arc::new(("admin".to_string(), "secret".to_string())),
             packages_dir: Arc::new(tmp.to_string_lossy().to_string()),
             turn: Arc::new((String::new(), String::new(), 0)),
@@ -6453,6 +6995,68 @@ mod tests {
         assert_eq!(v["data"]["state"], "ended");
     }
 
+    /// 票据契约：mode 可选（默认 view）、响应带 ws_url、非法 mode 拒绝
+    #[tokio::test]
+    async fn session_ticket_mode_and_ws_url() {
+        let state = test_state();
+        seed_controlled(&state, "200000003");
+        let (s, body) = post_json(
+            state.clone(),
+            "/api/v1/sessions",
+            &serde_json::json!({"device_id": "200000003"}).to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let sid = v["data"]["id"].as_str().unwrap().to_string();
+
+        // 显式 record
+        let (s, body) = post_json(
+            state.clone(),
+            &format!("/api/v1/sessions/{sid}/ticket"),
+            r#"{"mode":"record"}"#,
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["mode"], "record");
+        assert_eq!(v["ttl_secs"], 30);
+        assert_eq!(v["session_id"], sid.as_str());
+        let ws_url = v["ws_url"].as_str().unwrap();
+        assert!(ws_url.ends_with("/ws"), "ws_url 应是可直接升级的地址：{ws_url}");
+        assert!(ws_url.starts_with("ws://") || ws_url.starts_with("wss://"));
+
+        // 空体（旧调用方）→ 默认 view
+        let (s, body) = post_json(
+            state.clone(),
+            &format!("/api/v1/sessions/{sid}/ticket"),
+            "",
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["mode"], "view");
+
+        // 未知识别值
+        let (s, _) = post_json(
+            state.clone(),
+            &format!("/api/v1/sessions/{sid}/ticket"),
+            r#"{"mode":"control"}"#,
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // /viewer 页面公开（票据即凭据），管理端仍需 Basic
+        let (s, _) = get(state.clone(), "/viewer", false).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = get(state.clone(), "/admin/devices", false).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn fleet_crud_and_policy_inheritance() {
         let state = test_state();
@@ -6849,6 +7453,315 @@ mod tests {
             })
             .await;
             assert_eq!(rows, 0, "被拒绝的 SessionEnd 不应写审计");
+        }
+
+        /// 用 Authorization: Bearer <ticket> 升级（浏览器走 ?ticket=，这里覆盖头部路径）。
+        /// 票据被拒时握手返回 401/409，client_async 直接 Err。
+        async fn connect_ticket(url: &str, ticket: &str) -> Option<Client> {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            let addr = url.trim_start_matches("ws://").trim_end_matches("/ws");
+            let stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+            let mut req = url.into_client_request().ok()?;
+            req.headers_mut()
+                .insert("authorization", format!("Bearer {ticket}").parse().ok()?);
+            tokio_tungstenite::client_async(
+                req,
+                tokio_tungstenite::MaybeTlsStream::Plain(stream),
+            )
+            .await
+            .ok()
+            .map(|(ws, _)| ws)
+        }
+
+        /// 构造一条 RBF1 媒体帧（payload 任意，服务端不解析编码）
+        fn media_frame(kind: u8, flags: u8, seq: u32, f1: u16, f2: u16, payload: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(MEDIA_HEADER_LEN + payload.len());
+            v.extend_from_slice(b"RBF1");
+            v.push(kind);
+            v.push(flags);
+            v.extend_from_slice(&seq.to_be_bytes());
+            v.extend_from_slice(&0u64.to_be_bytes());
+            v.extend_from_slice(&f1.to_be_bytes());
+            v.extend_from_slice(&f2.to_be_bytes());
+            v.extend_from_slice(payload);
+            v
+        }
+
+        /// 起服务 + 注册被控端 + 建会话 + 签发票据，返回 (url, ticket, session_id)
+        async fn setup_viewer(state: &AppState, device: &str, mode: &str) -> (String, String, String) {
+            {
+                let conn = state.db.lock();
+                conn.execute(
+                    "INSERT OR IGNORE INTO devices(id, role, created_at, last_seen)
+                     VALUES(?1,'controlled',0,0)",
+                    rusqlite::params![device],
+                )
+                .unwrap();
+            }
+            let (s, body) = post_json(
+                state.clone(),
+                "/api/v1/sessions",
+                &serde_json::json!({"device_id": device}).to_string(),
+                true,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let sid = v["data"]["id"].as_str().unwrap().to_string();
+            let (s, body) = post_json(
+                state.clone(),
+                &format!("/api/v1/sessions/{sid}/ticket"),
+                &format!("{{\"mode\":\"{mode}\"}}"),
+                true,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let ticket = v["ticket"].as_str().unwrap().to_string();
+            let url = spawn(state.clone()).await;
+            (url, ticket, sid)
+        }
+
+        /// 票据 → viewer 注册 → 只读白名单 → 媒体/控制下行 → 一次性
+        #[tokio::test]
+        async fn viewer_ticket_registers_and_rejects_input() {
+            let state = test_state();
+            let (url, ticket, sid) = setup_viewer(&state, "200000002", "view").await;
+
+            // 被控端先上线（viewer 接入要求设备在线）
+            let mut agent = connect(&url).await;
+            send(
+                &mut agent,
+                serde_json::json!({"type":"register","id":"200000002","role":"controlled","pubkey":"pk-agent"}),
+            )
+            .await;
+            for _ in 0..100 {
+                if state.clients.read().contains_key("200000002") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(state.clients.read().contains_key("200000002"));
+
+            let mut viewer = connect_ticket(&url, &ticket).await.expect("票据应可升级");
+            let ack = next_json(&mut viewer).await.expect("viewer 应收到回执");
+            assert_eq!(ack["type"], "viewer_joined");
+            assert_eq!(ack["mode"], "view");
+            assert_eq!(ack["agent_online"], true);
+            assert_eq!(ack["session_id"], sid.as_str());
+
+            // Agent 侧收到 Incoming，且 viewer 标记为 true
+            let inc = next_json(&mut agent).await.expect("agent 应收到 viewer 加入通知");
+            assert_eq!(inc["type"], "incoming");
+            assert_eq!(inc["viewer"], true);
+            let vid = inc["from"].as_str().unwrap().to_string();
+
+            // 越权 input 被转发层拒绝；合法 ping 才转发
+            for bad in [
+                r#"{"t":"mouse_move","x":1,"y":2}"#,
+                r#"{"t":"key_down","k":"a"}"#,
+                r#"{"t":"clipboard","text":"x"}"#,
+            ] {
+                viewer
+                    .send(ClientMsg::Text(bad.into()))
+                    .await
+                    .unwrap();
+            }
+            viewer
+                .send(ClientMsg::Text(r#"{"t":"ping","t_ms":7}"#.into()))
+                .await
+                .unwrap();
+            let fwd = next_json(&mut agent).await.expect("ping 应转发给 agent");
+            assert_eq!(fwd["type"], "viewer_control");
+            assert_eq!(fwd["viewer"], vid.as_str());
+            assert_eq!(fwd["session_id"], sid.as_str());
+            assert!(fwd["payload"].as_str().unwrap().contains("\"ping\""));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(
+                state
+                    .rt
+                    .counters
+                    .viewer_messages_blocked
+                    .load(Ordering::Relaxed),
+                3,
+                "三条越权消息都应被拒绝"
+            );
+
+            // Agent → viewer：白名单内控制消息
+            send(
+                &mut agent,
+                serde_json::json!({
+                    "type":"viewer_payload",
+                    "payload":"{\"t\":\"stats\",\"fps\":30,\"kbps\":1500,\"buffered\":0}"
+                }),
+            )
+            .await;
+            let stats = next_json(&mut viewer).await.expect("viewer 应收到 stats");
+            assert_eq!(stats["t"], "stats");
+
+            // Agent → viewer：白名单外的控制消息应被丢弃（不会到达 viewer）
+            send(
+                &mut agent,
+                serde_json::json!({
+                    "type":"viewer_payload",
+                    "payload":"{\"t\":\"clipboard\",\"text\":\"secret\"}"
+                }),
+            )
+            .await;
+
+            // Agent → viewer：媒体帧二进制透传
+            agent
+                .send(ClientMsg::Binary(
+                    media_frame(0, 1, 1, 640, 360, &[0, 0, 0, 1, 0x67]).into(),
+                ))
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(3), viewer.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match frame {
+                ClientMsg::Binary(b) => {
+                    assert!(b.starts_with(b"RBF1"));
+                    assert_eq!(b.len(), MEDIA_HEADER_LEN + 5);
+                }
+                other => panic!("应收到二进制媒体帧，实际 {other:?}"),
+            }
+            assert_eq!(
+                state
+                    .rt
+                    .counters
+                    .media_frames_forwarded
+                    .load(Ordering::Relaxed),
+                1
+            );
+
+            // 票据一次性：第二次升级必须失败
+            assert!(
+                connect_ticket(&url, &ticket).await.is_none(),
+                "票据只能消费一次"
+            );
+
+            // 断开后注册表清理
+            drop(viewer);
+            for _ in 0..100 {
+                let empty = state
+                    .viewers
+                    .read()
+                    .get("200000002")
+                    .map(|m| m.is_empty())
+                    .unwrap_or(true);
+                if empty {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                state
+                    .viewers
+                    .read()
+                    .get("200000002")
+                    .map(|m| m.is_empty())
+                    .unwrap_or(true),
+                "viewer 断开后注册表应清理"
+            );
+        }
+
+        /// 已被拒绝的票据：会话已结束 / 租户被改绑 / 被控端离线
+        #[tokio::test]
+        async fn viewer_ticket_rejected_cases() {
+            let state = test_state();
+            let (url, ticket, sid) = setup_viewer(&state, "200000004", "view").await;
+            let mut agent = connect(&url).await;
+            send(
+                &mut agent,
+                serde_json::json!({"type":"register","id":"200000004","role":"controlled","pubkey":"pk"}),
+            )
+            .await;
+            for _ in 0..100 {
+                if state.clients.read().contains_key("200000004") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // 会话结束后票据作废
+            let (s, _) = post_json(
+                state.clone(),
+                &format!("/api/v1/sessions/{sid}/end"),
+                "{}",
+                true,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+            assert!(
+                connect_ticket(&url, &ticket).await.is_none(),
+                "已结束会话的票据必须拒绝"
+            );
+            assert_eq!(
+                state
+                    .rt
+                    .counters
+                    .viewer_ticket_rejected
+                    .load(Ordering::Relaxed),
+                1
+            );
+
+            // 票据绑定被篡改（tenant 与 session 不一致）
+            let (_, ticket2, _) = setup_viewer(&state, "200000004", "record").await;
+            {
+                let conn = state.db.lock();
+                conn.execute(
+                    "UPDATE session_tickets SET tenant_id='other' WHERE token_hash=?1",
+                    rusqlite::params![sha256_hex(&ticket2)],
+                )
+                .unwrap();
+            }
+            assert!(
+                connect_ticket(&url, &ticket2).await.is_none(),
+                "tenant 与 session 不一致必须拒绝"
+            );
+            assert_eq!(
+                state
+                    .rt
+                    .counters
+                    .viewer_ticket_rejected
+                    .load(Ordering::Relaxed),
+                2
+            );
+
+            // 被控端离线：票据不消费，直接 409
+            let (_, ticket3, _) = setup_viewer(&state, "200000005", "view").await;
+            assert!(
+                connect_ticket(&url, &ticket3).await.is_none(),
+                "设备离线时必须拒绝"
+            );
+            assert_eq!(
+                state
+                    .rt
+                    .counters
+                    .viewer_ticket_rejected
+                    .load(Ordering::Relaxed),
+                3
+            );
+            // 离线场景不消费票据：设备上线后同一票据仍可用（30s 内）
+            let mut agent5 = connect(&url).await;
+            send(
+                &mut agent5,
+                serde_json::json!({"type":"register","id":"200000005","role":"controlled","pubkey":"pk5"}),
+            )
+            .await;
+            for _ in 0..100 {
+                if state.clients.read().contains_key("200000005") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                connect_ticket(&url, &ticket3).await.is_some(),
+                "设备上线后票据应仍可用"
+            );
         }
 
         /// 超过 ws_max_frame 的帧应导致连接被关闭

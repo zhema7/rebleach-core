@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>只读查看端 · Rebleach</title>
+<style>
+:root{--bg:#0f1420;--panel:#171e2e;--line:#263050;--fg:#dbe4ff;--dim:#8b98b8;--acc:#4f7cff;--ok:#2fbf71;--warn:#e0a63e;--bad:#e5534b}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 "Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:12px;padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+header .brand{font-weight:700;color:var(--acc)}
+header .tag{font-size:12px;color:var(--dim);border:1px solid var(--line);border-radius:99px;padding:1px 9px}
+header .sp{flex:1}
+#status{font-size:12px;padding:3px 10px;border-radius:99px;background:rgba(139,152,184,.15);color:var(--dim)}
+#status.on{background:rgba(47,191,113,.15);color:var(--ok)}
+#status.warn{background:rgba(224,166,62,.15);color:var(--warn)}
+#status.bad{background:rgba(229,83,75,.15);color:var(--bad)}
+main{flex:1;min-height:0;display:flex;flex-direction:column;gap:10px;padding:14px 18px 18px}
+#stage{flex:1;min-height:240px;background:#070a12;border:1px solid var(--line);border-radius:12px;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative}
+/* 只读：画布不接收指针事件，不存在注入入口 */
+#screen{max-width:100%;max-height:100%;display:block;pointer-events:none;user-select:none;background:#070a12}
+#hint{position:absolute;color:var(--dim);font-size:13px;text-align:center;padding:0 20px;line-height:1.8}
+#bar{display:flex;gap:18px;flex-wrap:wrap;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 14px;font-size:12px;color:var(--dim)}
+#bar b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+#log{height:74px;overflow:auto;background:#0b101b;border:1px solid var(--line);border-radius:10px;padding:8px 12px;font:12px/1.6 Consolas,monospace;color:var(--dim)}
+#log .e{color:var(--bad)}#log .w{color:var(--warn)}#log .i{color:var(--dim)}
+#gate{max-width:520px;margin:6vh auto;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}
+#gate h1{font-size:17px;margin:0 0 6px}
+#gate p{color:var(--dim);font-size:13px;margin:0 0 14px}
+#gate input{width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--line);background:#0b101b;color:var(--fg);font:13px Consolas,monospace}
+#gate button{margin-top:12px;width:100%;padding:10px;border-radius:9px;border:1px solid var(--acc);background:#1b2a4d;color:#a8c1ff;cursor:pointer;font-size:14px}
+#gate button:hover{background:#22345c}
+.note{color:var(--dim);font-size:12px;margin-top:12px;line-height:1.7}
+.warnbox{border:1px solid rgba(224,166,62,.5);background:rgba(224,166,62,.08);color:var(--warn);border-radius:10px;padding:10px 12px;font-size:13px;display:none}
+.warnbox.show{display:block}
+#bar button{padding:2px 10px;border-radius:7px;border:1px solid var(--acc);background:#1b2a4d;color:#a8c1ff;cursor:pointer;font-size:12px}
+.hidden{display:none!important}
+a{color:var(--acc)}
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">Rebleach</span>
+  <span class="tag">只读查看端</span>
+  <span class="tag" id="modeTag">mode=view</span>
+  <span class="sp"></span>
+  <span id="status">未连接</span>
+</header>
+
+<main>
+  <div class="warnbox" id="warn"></div>
+
+  <div id="gate">
+    <h1>输入一次性票据</h1>
+    <p>票据由管理端 <code>POST /api/v1/sessions/{id}/ticket</code> 签发，30 秒内有效且只能使用一次。也可直接用
+      <code>/viewer?ticket=...</code> 打开本页。</p>
+    <input id="ticketInput" placeholder="粘贴 ticket" autocomplete="off" spellcheck="false">
+    <button id="connectBtn">连接</button>
+    <div class="note">只读模式：画面与声音单向输出，不注入鼠标/键盘；页面会回填 MediaFeedback 供发送端做码率自适应。</div>
+  </div>
+
+  <div id="stage" class="hidden">
+    <canvas id="screen" width="1280" height="720"></canvas>
+    <div id="hint">等待首帧…</div>
+  </div>
+
+  <div id="bar" class="hidden">
+    <span>会话 <b id="stSession">—</b></span>
+    <span>分辨率 <b id="stRes">—</b></span>
+    <span>FPS <b id="stFps">0</b></span>
+    <span>码率 <b id="stKbps">0</b> kbps</span>
+    <span>丢帧 <b id="stLost">0</b></span>
+    <span>RTT <b id="stRtt">—</b> ms</span>
+    <span>音频 <b id="stAudio">—</b></span>
+    <span>已解码 <b id="stFrames">0</b> 帧</span>
+    <button id="audioBtn" class="hidden" title="浏览器自动播放策略需要一次点击">开启声音</button>
+  </div>
+
+  <div id="log" class="hidden"></div>
+</main>
+
+<script>
+"use strict";
+/* ============================================================
+ * Rebleach Web 只读查看端
+ *
+ * 传输契约（与 server/src/main.rs、docs/Phase2-WebViewer-协议.md 对齐）：
+ *  - WS 升级：/ws?ticket=<ticket>（或 Authorization: Bearer <ticket>）
+ *  - 下行文本：服务端回执 {type:"viewer_joined"}；agent 的 ControlMsg JSON（t 字段）
+ *  - 下行二进制：RBF1 帧头
+ *      magic "RBF1"(4) | kind(1: 0=video 1=audio) | flags(1) | seq(u32 BE) |
+ *      ts_ms(u64 BE) | w_or_rate(u16 BE) | h_or_ch(u16 BE) | payload
+ *    flags: bit0=关键帧, bit1=还有后续分片（同 seq 分片需拼接）
+ *  - 上行文本：仅 hello / ping / media_feedback / request_keyframe
+ * ============================================================ */
+
+const qs = new URLSearchParams(location.search);
+const $ = (id) => document.getElementById(id);
+const HDR = 22;
+const MAGIC = 0x52424631; // "RBF1"
+
+const state = {
+  ws: null,
+  ticket: (qs.get("ticket") || "").trim(),
+  wsBase: qs.get("ws") || ((location.protocol === "https:" ? "wss" : "ws") + "://" + location.host + "/ws"),
+  mode: "view",
+  viewer: "",
+  session: "",
+  connected: false,
+  // 视频
+  decoder: null,
+  codec: "",
+  lastTsUs: 0,
+  canvas: $("screen"),
+  ctx: null,
+  width: 0,
+  height: 0,
+  frames: 0,
+  // 统计窗口
+  win: { t0: 0, frames: 0, bytes: 0, lost: 0, fps: 0, kbps: 0, jitter: 0, lastSeq: null },
+  rtt: null,
+  // 分片重组
+  frag: null,
+  audio: null,
+  audioInit: null,
+  audioFailed: false,
+  feedbackTimer: 0,
+  pingTimer: 0,
+  uiTimer: 0,
+  lastFrameAt: 0,
+  lastKeyReqAt: 0,
+};
+
+/* ---------------- 日志 / 状态 ---------------- */
+function log(msg, level) {
+  const el = $("log");
+  el.classList.remove("hidden");
+  const line = document.createElement("div");
+  line.className = level || "i";
+  const t = new Date().toLocaleTimeString();
+  line.textContent = "[" + t + "] " + msg;
+  el.appendChild(line);
+  while (el.childElementCount > 200) el.removeChild(el.firstChild);
+  el.scrollTop = el.scrollHeight;
+}
+function setStatus(text, kind) {
+  const el = $("status");
+  el.textContent = text;
+  el.className = kind || "";
+}
+function showWarn(text) {
+  const el = $("warn");
+  el.textContent = text;
+  el.classList.add("show");
+}
+
+/* ---------------- 能力检测：不可用时绝不消耗票据 ---------------- */
+function checkCaps() {
+  if (!window.isSecureContext) {
+    return "当前页面不是安全上下文（需 HTTPS 或 localhost），WebCodecs 与 AudioWorklet 不可用。";
+  }
+  if (typeof VideoDecoder === "undefined") {
+    return "此浏览器不支持 WebCodecs 解码（Safari 16.4 以下、旧版 Firefox）。请使用最新版 Chrome / Edge 桌面版，或升级 Safari。";
+  }
+  if (!window.AudioWorkletNode || !(window.AudioContext || window.webkitAudioContext)) {
+    return "此浏览器不支持 AudioWorklet，PCM 音频将无法播放（视频仍可能可用）。";
+  }
+  return "";
+}
+
+/* ---------------- MediaFeedback（AIMD 必需） ---------------- */
+function send(payload) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  try { state.ws.send(JSON.stringify(payload)); } catch (_) {}
+}
+function resetWindow(now) {
+  state.win.t0 = now;
+  state.win.frames = 0;
+  state.win.bytes = 0;
+  state.win.lost = 0;
+}
+function tickFeedback() {
+  if (!state.connected) return;
+  const now = performance.now();
+  const dt = Math.max(1, now - state.win.t0) / 1000;
+  // 录制模式不解码、不参与 AIMD，服务端也会拒绝其 feedback
+  if (state.mode === "view") {
+    send({
+      t: "media_feedback",
+      recv_fps: +(state.win.frames / dt).toFixed(2),
+      lost_frames: state.win.lost | 0,
+      goodput_kbps: +((state.win.bytes * 8) / 1000 / dt).toFixed(1),
+      jitter_ms: +state.win.jitter.toFixed(1),
+      rtt_ms: state.rtt == null ? 0 : +state.rtt.toFixed(1),
+    });
+  }
+  state.win.fps = +(state.win.frames / dt).toFixed(1);
+  state.win.kbps = +((state.win.bytes * 8) / 1000 / dt).toFixed(0);
+  resetWindow(now);
+}
+function tickPing() {
+  send({ t: "ping", t_ms: Date.now() });
+}
+function requestKeyframe() {
+  const now = Date.now();
+  if (now - state.lastKeyReqAt < 1000) return;
+  state.lastKeyReqAt = now;
+  send({ t: "request_keyframe" });
+  log("请求关键帧");
+}
+
+/* ---------------- H.264 / 视频 ---------------- */
+function parseAvcCodec(u8) {
+  // 从 Annex-B 里找 SPS(NAL type 7)，拼出 avc1.PPCCLL
+  for (let i = 0; i + 4 < u8.length; i++) {
+    if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1) {
+      if ((u8[i + 3] & 0x1f) === 7 && i + 6 < u8.length) {
+        const hex = (n) => n.toString(16).padStart(2, "0");
+        return "avc1." + hex(u8[i + 4]) + hex(u8[i + 5]) + hex(u8[i + 6]);
+      }
+      i += 2;
+    }
+  }
+  return "";
+}
+
+function initDecoder(codec) {
+  if (state.decoder) { try { state.decoder.close(); } catch (_) {} }
+  state.codec = codec;
+  const dec = new VideoDecoder({
+    output: (frame) => {
+      try {
+        const c = state.canvas;
+        if (state.width !== frame.displayWidth || state.height !== frame.displayHeight) {
+          state.width = frame.displayWidth;
+          state.height = frame.displayHeight;
+          c.width = state.width;
+          c.height = state.height;
+          $("stRes").textContent = state.width + "×" + state.height;
+        }
+        if (!state.ctx) state.ctx = c.getContext("2d", { alpha: false });
+        state.ctx.drawImage(frame, 0, 0);
+        state.frames++;
+        state.win.frames++;
+        state.lastFrameAt = performance.now();
+        $("hint").classList.add("hidden");
+      } finally {
+        frame.close();
+      }
+    },
+    error: (e) => {
+      log("解码错误：" + (e && e.message ? e.message : e), "e");
+      setStatus("解码异常", "bad");
+      requestKeyframe();
+    },
+  });
+  dec.configure({ codec, optimizeForLatency: true, avc: { format: "annexb" } });
+  state.decoder = dec;
+  log("解码器已配置：" + codec);
+}
+
+function decodeVideo(payload, key, tsMs) {
+  const codec = key ? parseAvcCodec(payload) : "";
+  if (key && codec && codec !== state.codec) initDecoder(codec);
+  if (!state.decoder) {
+    if (!key) return; // 丢到首个关键帧为止
+    const fallback = parseAvcCodec(payload) || "avc1.42E01E";
+    initDecoder(fallback);
+  }
+  const tsUs = Math.max(state.lastTsUs + 1, tsMs * 1000);
+  state.lastTsUs = tsUs;
+  try {
+    state.decoder.decode(new EncodedVideoChunk({
+      type: key ? "key" : "delta",
+      timestamp: tsUs,
+      data: payload,
+    }));
+  } catch (e) {
+    log("提交解码失败：" + e.message, "e");
+    requestKeyframe();
+  }
+}
+
+/* ---------------- 音频（AudioWorklet 播 PCM） ---------------- */
+const WORKLET_SRC = `
+class PcmPlayer extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.data = new Float32Array(0); // 交织 PCM
+    this.ch = 1;
+    this.readFrame = 0;
+    this.port.onmessage = (e) => {
+      const d = e.data;
+      if (d.channels) this.ch = d.channels;
+      const old = this.data.subarray(this.readFrame * this.ch);
+      const next = new Float32Array(old.length + d.pcm.length);
+      next.set(old); next.set(d.pcm, old.length);
+      this.data = next; this.readFrame = 0;
+      // 最多缓存 1 秒，超出丢弃最旧的
+      const maxFrames = sampleRate;
+      const frames = this.data.length / this.ch;
+      if (frames > maxFrames) {
+        this.data = this.data.slice((frames - maxFrames) * this.ch);
+      }
+    };
+  }
+  process(inputs, outputs) {
+    const out = outputs[0], ch = out.length, n = out[0].length, c = this.ch;
+    const total = (this.data.length / c) | 0;
+    for (let i = 0; i < n; i++) {
+      const f = this.readFrame + i;
+      const ok = f < total;
+      for (let k = 0; k < ch; k++) {
+        out[k][i] = ok ? this.data[c * f + Math.min(k, c - 1)] : 0;
+      }
+    }
+    this.readFrame += n;
+    if (this.readFrame > sampleRate) {
+      this.data = this.data.slice(this.readFrame * c);
+      this.readFrame = 0;
+    }
+    return true;
+  }
+}
+registerProcessor('pcm-player', PcmPlayer);
+`;
+
+async function ensureAudio(rate, channels) {
+  if (state.audio) {
+    if (channels) state.audio.node.port.postMessage({ channels, pcm: new Float32Array(0) });
+    return state.audio;
+  }
+  if (state.audioInit) return state.audioInit;
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx || !window.AudioWorkletNode) return null;
+  state.audioInit = (async () => {
+    let ctx;
+    try {
+      ctx = new Ctx({ sampleRate: rate || 48000, latencyHint: "interactive" });
+    } catch (_) {
+      ctx = new Ctx({ latencyHint: "interactive" });
+    }
+    const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "application/javascript" }));
+    try {
+      await ctx.audioWorklet.addModule(url);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    const node = new AudioWorkletNode(ctx, "pcm-player", {
+      numberOfInputs: 0,
+      outputChannelCount: [2],
+    });
+    node.connect(ctx.destination);
+    node.port.postMessage({ channels: channels || 2, pcm: new Float32Array(0) });
+    state.audio = { ctx, node, rate: ctx.sampleRate, channels: channels || 2 };
+    $("stAudio").textContent = ctx.sampleRate + " Hz" + (ctx.state === "running" ? "" : "（待启用）");
+    if (ctx.state !== "running") {
+      // 浏览器自动播放策略：需要一次用户手势才能出声
+      $("audioBtn").classList.remove("hidden");
+      log("音频已就绪，点击「开启声音」解除浏览器自动播放限制");
+    }
+    log("音频已启动：" + ctx.sampleRate + " Hz / " + (channels || 2) + "ch");
+    return state.audio;
+  })();
+  try {
+    return await state.audioInit;
+  } catch (e) {
+    state.audioInit = null;
+    throw e;
+  }
+}
+
+function playAudio(payload, rate, channels) {
+  if (!state.audio || payload.byteLength < 2) return;
+  const pcm = new Int16Array(payload.buffer, payload.byteOffset, payload.byteLength >> 1);
+  const f32 = new Float32Array(pcm.length);
+  for (let i = 0; i < pcm.length; i++) f32[i] = pcm[i] / 32768;
+  const ch = channels || state.audio.channels || 2;
+  state.audio.channels = ch;
+  state.audio.node.port.postMessage({ pcm: f32, channels: ch }, [f32.buffer]);
+}
+
+/* ---------------- 媒体帧解析 ---------------- */
+function onMedia(buf) {
+  if (buf.byteLength < HDR) return;
+  const dv = new DataView(buf);
+  if (dv.getUint32(0) !== MAGIC) return;
+  const kind = dv.getUint8(4);
+  const flags = dv.getUint8(5);
+  const seq = dv.getUint32(6);
+  const tsMs = Number(dv.getBigUint64(8));
+  const f1 = dv.getUint16(16);
+  const f2 = dv.getUint16(18);
+  let payload = new Uint8Array(buf, HDR);
+  state.win.bytes += buf.byteLength;
+
+  if (kind === 0) {
+    // 丢帧统计（seq 间隙）
+    const last = state.win.lastSeq;
+    if (last == null) state.win.lastSeq = seq;
+    else if (seq > last) {
+      if (seq > last + 1) state.win.lost += seq - last - 1;
+      state.win.lastSeq = seq;
+    }
+    // 分片重组：flags bit1 表示后面还有
+    if (flags & 0x02) {
+      if (!state.frag || state.frag.seq !== seq) state.frag = { seq, chunks: [] };
+      state.frag.chunks.push(payload);
+      return;
+    }
+    if (state.frag && state.frag.seq === seq) {
+      state.frag.chunks.push(payload);
+      const total = state.frag.chunks.reduce((n, c) => n + c.length, 0);
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const c of state.frag.chunks) { merged.set(c, off); off += c.length; }
+      state.frag = null;
+      payload = merged;
+    }
+    decodeVideo(payload, !!(flags & 0x01), tsMs);
+  } else if (kind === 1) {
+    // 音频帧头复用两个 u16：采样率 / 声道数
+    const rate = f1 || 48000;
+    const ch = f2 || 1;
+    if (!state.audio) {
+      if (state.audioFailed) return;
+      ensureAudio(rate, ch)
+        .then(() => playAudio(payload, rate, ch))
+        .catch((e) => {
+          state.audioFailed = true;
+          log("音频初始化失败：" + e.message, "e");
+        });
+    } else {
+      playAudio(payload, rate, ch);
+    }
+  }
+}
+
+function onText(text) {
+  let msg;
+  try { msg = JSON.parse(text); } catch (_) { return; }
+  if (msg.type === "viewer_joined") {
+    state.viewer = msg.viewer || "";
+    state.session = msg.session_id || "";
+    state.mode = msg.mode === "record" ? "record" : "view";
+    $("stSession").textContent = state.session || "—";
+    $("modeTag").textContent = "mode=" + state.mode;
+    if (!msg.agent_online) {
+      setStatus("被控端离线", "warn");
+      showWarn("被控端当前不在线，画面将无法到达。请确认设备已启动并注册到同一服务端。");
+    }
+    log("已加入会话 " + state.session + "（" + state.mode + "，viewer=" + state.viewer + "）");
+    return;
+  }
+  if (msg.type === "error") {
+    setStatus("服务端拒绝", "bad");
+    log("服务端错误 " + (msg.code || "") + "：" + (msg.message || ""), "e");
+    return;
+  }
+  switch (msg.t) {
+    case "pong":
+      state.rtt = Math.max(0, Date.now() - Number(msg.t_ms || 0));
+      $("stRtt").textContent = state.rtt.toFixed(0);
+      break;
+    case "media_config":
+      if (msg.audio) ensureAudio(msg.audio.sample_rate, msg.audio.channels).catch((e) => log("音频初始化失败：" + e.message, "e"));
+      break;
+    case "stats":
+      log("被控端：" + msg.fps + " fps / " + msg.kbps + " kbps / 缓冲 " + msg.buffered);
+      break;
+    case "log":
+      log("[agent] " + (msg.msg || ""), msg.level === "error" ? "e" : msg.level === "warn" ? "w" : "i");
+      break;
+    case "monitors":
+      if (Array.isArray(msg.list)) log("显示器数量：" + msg.list.length);
+      break;
+    default:
+      break;
+  }
+}
+
+/* ---------------- 连接生命周期 ---------------- */
+function connect(ticket) {
+  if (!ticket) return;
+  const blocked = checkCaps();
+  if (blocked) {
+    showWarn(blocked);
+    setStatus("浏览器不支持", "bad");
+    return;
+  }
+  const url = state.wsBase + (state.wsBase.includes("?") ? "&" : "?") + "ticket=" + encodeURIComponent(ticket);
+  setStatus("连接中…", "warn");
+  $("gate").classList.add("hidden");
+  $("stage").classList.remove("hidden");
+  $("bar").classList.remove("hidden");
+
+  let ws;
+  try { ws = new WebSocket(url); } catch (e) {
+    setStatus("连接失败", "bad");
+    log("WebSocket 创建失败：" + e.message, "e");
+    return;
+  }
+  ws.binaryType = "arraybuffer";
+  state.ws = ws;
+
+  ws.onopen = () => {
+    state.connected = true;
+    setStatus("已连接", "on");
+    log("WebSocket 已连接（票据已消费，刷新需要新票据）");
+    send({ t: "hello", proto: 1, caps: ["webcodecs", "audio-worklet", "feedback"] });
+    resetWindow(performance.now());
+    state.feedbackTimer = setInterval(tickFeedback, 200);
+    state.pingTimer = setInterval(tickPing, 1000);
+    tickPing();
+    state.uiTimer = setInterval(updateUi, 500);
+  };
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === "string") onText(ev.data);
+    else onMedia(ev.data);
+  };
+  ws.onerror = () => log("WebSocket 错误（票据无效/过期/被控端离线都可能触发）", "e");
+  ws.onclose = (ev) => {
+    state.connected = false;
+    clearInterval(state.feedbackTimer);
+    clearInterval(state.pingTimer);
+    clearInterval(state.uiTimer);
+    setStatus(ev.code === 1000 ? "已断开" : "连接关闭", "bad");
+    log("连接关闭 code=" + ev.code + (ev.reason ? " " + ev.reason : ""), "w");
+    if (!state.frames) $("hint").textContent = "连接已关闭。票据一次性，请重新签发后刷新。";
+  };
+}
+
+function updateUi() {
+  $("stFps").textContent = state.win.fps.toFixed(1);
+  $("stKbps").textContent = String(state.win.kbps);
+  $("stLost").textContent = String(state.win.lost);
+  $("stFrames").textContent = String(state.frames);
+  if (state.width) $("stRes").textContent = state.width + "×" + state.height;
+  // 2 秒无帧 → 请求关键帧（限流 1 次/秒）
+  if (state.connected && state.frames > 0 && performance.now() - state.lastFrameAt > 2000) requestKeyframe();
+}
+
+/* ---------------- 入口 ---------------- */
+(function boot() {
+  $("audioBtn").addEventListener("click", async () => {
+    if (!state.audio) return;
+    try {
+      await state.audio.ctx.resume();
+      $("stAudio").textContent = state.audio.ctx.sampleRate + " Hz";
+      $("audioBtn").classList.add("hidden");
+      log("音频已启用");
+    } catch (e) {
+      log("音频启用失败：" + e.message, "e");
+    }
+  });
+  if (state.ticket) {
+    connect(state.ticket);
+    return;
+  }
+  const blocked = checkCaps();
+  if (blocked) {
+    showWarn(blocked);
+    setStatus("浏览器不支持", "bad");
+  }
+  $("connectBtn").addEventListener("click", () => {
+    const t = $("ticketInput").value.trim();
+    if (!t) { showWarn("请先粘贴票据"); return; }
+    connect(t);
+  });
+  $("ticketInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("connectBtn").click();
+  });
+})();
+</script>
+</body>
+</html>
