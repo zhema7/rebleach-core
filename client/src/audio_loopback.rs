@@ -37,8 +37,9 @@ mod imp {
     use anyhow::{Context, Result, anyhow};
     use tracing::{info, warn};
     use windows::Win32::Media::Audio::{
-        AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, IAudioCaptureClient, IAudioClient, IMMDevice,
-        IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE, IAudioCaptureClient, IAudioClient,
+        IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -405,8 +406,11 @@ mod imp {
                     wBitsPerSample: 16,
                     cbSize: 0,
                 };
+                // 共享模式下设备只接受自己的混音格式；请求不同格式必须让音频引擎做
+                // 格式转换（AUTOCONVERTPCM）与重采样（SRC_DEFAULT_QUALITY），
+                // 否则 24bit/32bit 混音设备会直接返回 AUDCLNT_E_UNSUPPORTED_FORMAT。
                 warn!(
-                    "🔈 设备混音格式不可用（{}Hz {}ch {}bit tag={}，{}），改用 16bit PCM 重试",
+                    "🔈 设备混音格式不可用（{}Hz {}ch {}bit tag={}，{}），改用 16bit PCM + 自动转换重试",
                     rate,
                     channels,
                     bits,
@@ -419,7 +423,9 @@ mod imp {
                 );
                 init = client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
-                    STREAMFLAGS_LOOPBACK,
+                    STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                     BUFFER_DURATION_HNS,
                     0,
                     &wfx,

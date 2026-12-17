@@ -214,20 +214,30 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    let rec_ctrlc = rec.clone();
     rt.block_on(async move {
         // record 模式不解码，不回填 MediaFeedback（服务端也会拒绝该消息）
-        let task = tokio::spawn(async move { session::run_viewer_with(cfg, sink, false).await });
-        tokio::select! {
-            joined = task => {
+        let mut task = tokio::spawn(async move { session::run_viewer_with(cfg, sink, false).await });
+        let interrupted = tokio::select! {
+            joined = &mut task => {
                 match joined {
                     Ok(Ok(())) => info!("只读会话正常结束"),
                     Ok(Err(e)) => error!("只读会话失败: {e:#}"),
                     Err(e) => error!("只读会话任务异常: {e}"),
                 }
+                false
             }
             _ = tokio::signal::ctrl_c() => {
-                info!("收到 Ctrl-C，收尾录制后退出");
+                info!("收到 Ctrl-C，停止会话并收尾录制");
+                true
             }
+        };
+        if interrupted {
+            // 先停会话任务再收尾：避免 MP4 写完 moov / WAV 回填完头之后还有帧插入
+            task.abort();
+            let _ = task.await;
+            // 显式封段（WAV 头回填、mdat+moov 收尾都在写盘线程里完成）
+            rec_ctrlc.session_end();
         }
     });
 

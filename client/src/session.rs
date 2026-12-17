@@ -2451,6 +2451,59 @@ async fn viewer_session_once(
 const WS_MEDIA_QUEUE: usize = 64;
 
 // ============================================================
+// 被控端：采集管线互斥（WebRTC 主控端 vs Web 查看端）
+// ============================================================
+/// Web 查看端是否允许启动 RBF1 采集管线。
+///
+/// `video::spawn_capture_supervisor` 每次启动都会：
+/// - 起一套采集/转换/编码线程 + 自愈看门狗（连续 6s 不出帧就 Restart）；
+/// - 把 `USER_MAX_WIDTH` 重置为默认 1080p 档。
+/// 因此 WebRTC 主控端与 Web 查看端**不能同时各起一条**：两个看门狗会互相判定对方
+/// "没出帧"而反复重启，画质上限也会被对方重置。策略是主控端优先：
+/// 有主控端会话时明确拒绝 viewer，主控端全部断开后再自动恢复推流。
+pub(crate) fn viewer_pipeline_allowed(controllers: usize) -> bool {
+    controllers == 0
+}
+
+/// 主控端全部断开后是否应恢复 RBF1 推流（仍有 viewer 在等，且当前没有推流）
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub(crate) fn should_resume_web_push(
+    controllers: usize,
+    viewers: usize,
+    push_active: bool,
+) -> bool {
+    controllers == 0 && viewers > 0 && !push_active
+}
+
+/// 给某个 viewer（viewer="" 表示广播）回一条状态提示。
+/// 走 `viewer_payload`，与服务端契约 §5 一致；页面可直接展示 `log.msg`。
+#[cfg(feature = "desktop")]
+fn notify_viewers(
+    out_tx: &mpsc::UnboundedSender<WsMsg>,
+    viewer: &str,
+    level: &str,
+    msg: &str,
+) {
+    let _ = out_tx.send(WsMsg::ViewerPayload {
+        viewer: viewer.to_string(),
+        payload: ControlMsg::Log {
+            level: level.to_string(),
+            msg: msg.to_string(),
+        }
+        .to_json(),
+    });
+}
+
+#[cfg(not(feature = "desktop"))]
+fn notify_viewers(
+    _out_tx: &mpsc::UnboundedSender<WsMsg>,
+    _viewer: &str,
+    _level: &str,
+    _msg: &str,
+) {
+}
+
+// ============================================================
 // 被控端：信令主循环
 // ============================================================
 async fn controlled_session(
@@ -2520,8 +2573,32 @@ async fn controlled_session(
         mpsc::unbounded_channel::<(String, RTCPeerConnectionState)>();
     // Web 查看端（WebRTC 之外的第二条只读链路）：viewer 集合 + 单路 RBF1 推流
     let mut web_viewers: std::collections::HashSet<String> = Default::default();
+    // 因"已有主控端占用采集管线"被拒绝的 viewer：其后续 ViewerControl 不再把它算作已接入
+    let mut rejected_viewers: std::collections::HashSet<String> = Default::default();
     #[cfg(feature = "desktop")]
     let mut web_push: Option<crate::webviewer::ViewerPush> = None;
+
+    // 主控端全部断开后恢复 RBF1 推流（仅 desktop 构建；非 desktop 无采集能力）
+    #[cfg(feature = "desktop")]
+    macro_rules! resume_web_push {
+        () => {
+            if should_resume_web_push(sessions.len(), web_viewers.len(), web_push.is_some()) {
+                info!(
+                    "👁️ 主控端已全部断开，恢复 RBF1 推流（{} 个 viewer 在等）",
+                    web_viewers.len()
+                );
+                web_push = Some(crate::webviewer::spawn(
+                    media_tx.clone(),
+                    out_tx.clone(),
+                    cfg.fps,
+                ));
+            }
+        };
+    }
+    #[cfg(not(feature = "desktop"))]
+    macro_rules! resume_web_push {
+        () => {};
+    }
 
     loop {
         tokio::select! {
@@ -2538,6 +2615,7 @@ async fn controlled_session(
                     set_busy(!sessions.is_empty());
                 }
                 pending_ice.remove(&peer);
+                resume_web_push!();
             }
             msg_res = ws_stream.next() => {
                 let Some(Ok(msg)) = msg_res else {
@@ -2564,6 +2642,26 @@ async fn controlled_session(
                         if viewer {
                             // 服务端契约 §8：viewer 走 WS 上的 RBF1 媒体帧，**不建 WebRTC、不等 SDP**。
                             info!("👁️ {from} 是 Web 只读查看/录制端（RBF1）：不建 WebRTC，只推媒体");
+                            // 采集管线互斥：已有主控端时明确拒绝，而不是再起一条采集+看门狗
+                            if !viewer_pipeline_allowed(sessions.len()) {
+                                warn!(
+                                    "拒绝 Web 查看端 {from}：已有 {} 路 WebRTC 主控端占用采集管线",
+                                    sessions.len()
+                                );
+                                status(
+                                    &sink,
+                                    format!("Web 查看端 {from} 被拒绝（已有主控端共享屏幕）"),
+                                );
+                                rejected_viewers.insert(from.clone());
+                                notify_viewers(
+                                    &out_tx,
+                                    &from,
+                                    "error",
+                                    "被控端正在向主控端共享屏幕，采集管线同一时刻只允许一条；请断开主控端后重试",
+                                );
+                                continue;
+                            }
+                            rejected_viewers.remove(&from);
                             web_viewers.insert(from.clone());
                             set_busy(true);
                             #[cfg(feature = "desktop")]
@@ -2608,6 +2706,7 @@ async fn controlled_session(
                     }
                     WsMsg::ViewerLeft { viewer, reason } => {
                         web_viewers.remove(&viewer);
+                        rejected_viewers.remove(&viewer);
                         info!(
                             "👋 Web 查看端 {viewer} 断开（{reason}），剩余 {} 路",
                             web_viewers.len()
@@ -2628,7 +2727,10 @@ async fn controlled_session(
                     }
                     WsMsg::ViewerControl { viewer, payload, .. } => {
                         // 服务端已做白名单；这里再兜一层（viewer_allows），并只处理链路级消息
-                        web_viewers.insert(viewer.clone());
+                        // 被拒绝的 viewer 仍可能发 ping/feedback：不要把它重新算作已接入
+                        if !rejected_viewers.contains(&viewer) {
+                            web_viewers.insert(viewer.clone());
+                        }
                         #[cfg(feature = "desktop")]
                         if let Some(p) = &web_push {
                             if let Some(reply) = crate::webviewer::handle_control(&p.stats, &payload) {
@@ -2675,6 +2777,19 @@ WsMsg::Turn { urls, username, credential, ttl } => {
                         let viewer = viewer_peers.get(&to).copied().unwrap_or(false);
                         match setup_controlled(&out_tx, to.clone(), sdp_str, cfg.fps, closed_tx.clone(), cfg.ice_servers.as_slice(), &identity, viewer).await {
                             Ok(s) => {
+                                // 采集管线互斥：主控端优先。先停掉 RBF1 推流并告知 viewer，
+                                // 避免两条采集/编码 + 两个自愈看门狗互相重启、互踩 USER_MAX_WIDTH。
+                                #[cfg(feature = "desktop")]
+                                if let Some(p) = web_push.take() {
+                                    warn!("🖥️ 主控端接入，暂停 RBF1 推流（采集管线只允许一条）");
+                                    notify_viewers(
+                                        &out_tx,
+                                        "",
+                                        "warn",
+                                        "主控端已接入，只读推流暂停；主控端断开后自动恢复",
+                                    );
+                                    p.stop();
+                                }
                                 info!("✅ 被控端会话建立（{to}），answer 已发出");
                                 // 回放先于会话到达的 trickle 候选（远端描述已在 setup 内设好）
                                 let backlog = pending_ice.remove(&to).unwrap_or_default();
@@ -2705,6 +2820,7 @@ WsMsg::Turn { urls, username, credential, ttl } => {
                         }
                         pending_ice.remove(&peer);
                         set_busy(!sessions.is_empty());
+                        resume_web_push!();
                     }
                     WsMsg::SessionEnd { peer, reason } => {
                         info!("🔚 会话结束 peer={peer} reason={reason}");
@@ -2714,6 +2830,7 @@ WsMsg::Turn { urls, username, credential, ttl } => {
                         }
                         pending_ice.remove(&peer);
                         set_busy(!sessions.is_empty());
+                        resume_web_push!();
                     }
                     WsMsg::Error { code, message } => {
                         error!("❌ 服务器错误 [{code}]: {message}");
@@ -3383,6 +3500,23 @@ async fn add_remote_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 采集管线互斥：有主控端时 viewer 必须被拒绝（否则两条采集+看门狗互踩）
+    #[test]
+    fn viewer_pipeline_is_rejected_while_controller_active() {
+        assert!(viewer_pipeline_allowed(0), "无主控端时允许 viewer");
+        assert!(!viewer_pipeline_allowed(1), "1 路主控端在共享屏幕时必须拒绝");
+        assert!(!viewer_pipeline_allowed(3));
+    }
+
+    /// 主控端全部断开后，仍在等待的 viewer 应恢复推流；已有推流/无人等待则不重复启动
+    #[test]
+    fn resume_web_push_only_when_worthy() {
+        assert!(should_resume_web_push(0, 1, false), "无主控端 + 有 viewer → 恢复");
+        assert!(!should_resume_web_push(1, 1, false), "主控端还在 → 不恢复");
+        assert!(!should_resume_web_push(0, 0, false), "没有 viewer → 不启动");
+        assert!(!should_resume_web_push(0, 2, true), "已经在推流 → 不重复启动");
+    }
 
     #[test]
     fn parse_stun_and_turn() {

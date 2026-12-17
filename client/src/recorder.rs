@@ -1911,4 +1911,62 @@ mod tests {
         assert!(audit.contains("test_event"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Ctrl+C 路径：先 `session_end()`（封段）再 `finish()`（退出），
+    /// 产物必须仍然可播——MP4 有 moov、WAV 头大小回填正确，且不会多出空分段。
+    #[test]
+    fn session_end_then_finish_finalizes_containers() {
+        let dir = tmp_dir("ctrlc");
+        let rec = Recorder::start(RecordConfig {
+            out_dir: dir.clone(),
+            segment_secs: 0,
+            segment_bytes: 0,
+            queue_depth: 16,
+        })
+        .unwrap();
+        let sps = make_sps(320, 180);
+        let pps = vec![0x68u8, 0xce, 0x3c, 0x80];
+        rec.video(
+            true,
+            0,
+            make_annex_b(&[&sps, &pps, &dummy_slice(0x65, 128)]),
+        );
+        // RBF1 音频：20ms @48k 2ch = 3840B
+        rec.audio_pcm(48_000, 2, vec![0x22u8; 3840]);
+        rec.session_end(); // 相当于 Ctrl+C 时先停会话
+        let stats = rec.finish(); // 再收尾写盘线程
+        assert_eq!(stats.segments.load(Ordering::Relaxed), 1, "只应有一个分段");
+
+        let mp4 = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "mp4"))
+            .expect("应产出 MP4");
+        let data = std::fs::read(&mp4).unwrap();
+        assert_eq!(&data[4..8], b"ftyp");
+        assert!(data.windows(4).any(|w| w == b"moov"), "MP4 必须有 moov");
+
+        #[cfg(not(feature = "opus"))]
+        {
+            let wav = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|x| x == "wav"))
+                .expect("无 opus 时应写 WAV");
+            let w = std::fs::read(&wav).unwrap();
+            assert_eq!(
+                u32::from_le_bytes([w[4], w[5], w[6], w[7]]) as usize,
+                w.len() - 8,
+                "RIFF 大小应在收尾时回填"
+            );
+            assert_eq!(
+                u32::from_le_bytes([w[40], w[41], w[42], w[43]]) as usize,
+                3840,
+                "data 大小应在收尾时回填"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

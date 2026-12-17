@@ -7,10 +7,13 @@
 //! - 收到 `viewer_control` 时按白名单处理（ping/media_feedback/request_keyframe），
 //!   `viewer_left` 后最后一个 viewer 断开即停止采集。
 //!
-//! 编码流与 WebRTC 主控端**共用同一条采集/编码管线**（`video::spawn_capture_supervisor`），
-//! 因此不会出现"两路编码抢 CPU"的问题；两条链路的帧各自独立编号、互不影响。
+//! 编码流**不与 WebRTC 主控端同时存在**：两者各起一套采集/编码线程 + 自愈看门狗，
+//! 并会互相重置 `USER_MAX_WIDTH`（采集监督器启动时写默认档），所以信令层做了互斥：
+//! - 已有主控端会话时，viewer 接入被明确拒绝（`ControlMsg::Log{level:"error"}`）；
+//! - 主控端接入时暂停 RBF1 推流，最后一个主控端断开后自动恢复。
+//! 见 `session::viewer_pipeline_allowed` / `should_resume_web_push`。
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use tokio::sync::mpsc;
@@ -32,6 +35,8 @@ pub struct ViewerPush {
     pub stats: Arc<video::Stats>,
     task: tokio::task::JoinHandle<()>,
     frames_dropped: Arc<AtomicU64>,
+    /// 通知音频采集线程退出（采集句柄活在该线程里）
+    audio_stop: Arc<AtomicBool>,
 }
 
 impl ViewerPush {
@@ -42,13 +47,18 @@ impl ViewerPush {
 
     /// 最后一个 viewer 离开时调用：停止采集与推流
     pub fn stop(self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&self) {
+        self.audio_stop.store(true, Ordering::Relaxed);
         self.task.abort();
     }
 }
 
 impl Drop for ViewerPush {
     fn drop(&mut self) {
-        self.task.abort();
+        self.shutdown();
     }
 }
 
@@ -67,22 +77,65 @@ pub fn spawn(
     let cap = video::spawn_capture_supervisor(tx, fps, stats.clone());
 
     // RBF1 音频（契约 §6）：48kHz 双声道 s16le，20ms 一帧，seq 与视频独立。
-    // 采集侧复用与 DataChannel 完全相同的管线，只是把 sink 换成 PCM 通道。
+    // 打开 WASAPI/cpal 最坏要等 3s（音频服务未响应/设备被独占），**不能**放在信令循环里同步做，
+    // 否则心跳、Offer 处理、viewer 控制都会一起卡住。这里交给独立线程，句柄留在该线程保活。
     let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<u8>>(16);
-    let audio_cap = crate::audio::start_capture_with(
-        crate::audio::AudioSink::Pcm48Stereo(pcm_tx.clone()),
-        crate::audio_codec::Codec::Pcm48Stereo,
-        crate::audio::source_from_env(),
-    );
-    match &audio_cap {
-        Ok(h) => info!(
-            "🎧 RBF1 音频已启用（48kHz 2ch s16le，源={}）",
-            h.source.name()
-        ),
-        Err(e) => warn!("RBF1 音频不可用，仅推视频: {e:#}"),
+    // 保活一个发送端：音频线程退出后 recv 不会立刻返回 None（否则会误伤视频推流）
+    let pcm_hold = pcm_tx.clone();
+    let audio_stop = Arc::new(AtomicBool::new(false));
+    let audio_stop_thread = audio_stop.clone();
+    let ctl_notice = ctl_tx.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("rbf1-audio".into())
+        .spawn(move || {
+            let requested = crate::audio::source_from_env();
+            match crate::audio::start_capture_with(
+                crate::audio::AudioSink::Pcm48Stereo(pcm_tx),
+                crate::audio_codec::Codec::Pcm48Stereo,
+                requested,
+            ) {
+                Ok(h) => {
+                    info!(
+                        "🎧 RBF1 音频已启用（48kHz 2ch s16le，源={}）",
+                        h.source.name()
+                    );
+                    if h.source != requested {
+                        // 通知页面：实际源与请求不一致（不是静默降级）
+                        let _ = ctl_notice.send(WsMsg::ViewerPayload {
+                            viewer: String::new(),
+                            payload: ControlMsg::Log {
+                                level: "warn".into(),
+                                msg: format!(
+                                    "系统声音不可用，已回退{}；如需系统声音请检查被控端音频输出设备",
+                                    h.source.name()
+                                ),
+                            }
+                            .to_json(),
+                        });
+                    }
+                    // 采集句柄必须活到停止：drop 即 Stream::pause → 采集停止
+                    while !audio_stop_thread.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    drop(h);
+                    info!("🔇 RBF1 音频采集已停止");
+                }
+                Err(e) => {
+                    warn!("RBF1 音频不可用，仅推视频: {e:#}");
+                    let _ = ctl_notice.send(WsMsg::ViewerPayload {
+                        viewer: String::new(),
+                        payload: ControlMsg::Log {
+                            level: "warn".into(),
+                            msg: format!("音频不可用（仅视频）：{e:#}"),
+                        }
+                        .to_json(),
+                    });
+                }
+            }
+        })
+    {
+        warn!("RBF1 音频线程创建失败（仅推视频）: {e}");
     }
-    // 无论采集是否成功都保留一个发送端，避免 recv 立刻返回 None 导致退出
-    let pcm_hold = pcm_tx;
     let dropped = Arc::new(AtomicU64::new(0));
     let dropped_task = dropped.clone();
     let stats_task = stats.clone();
@@ -90,7 +143,6 @@ pub fn spawn(
     let task = tokio::spawn(async move {
         // 句柄必须活到任务结束，否则采集线程会被回收
         let _cap = cap;
-        let _audio = audio_cap;
         let _pcm_hold = pcm_hold;
         let mut audio_seq: u32 = 0;
         let mut seq: u32 = 0;
@@ -195,6 +247,7 @@ pub fn spawn(
         stats,
         task,
         frames_dropped: dropped,
+        audio_stop,
     }
 }
 

@@ -83,6 +83,13 @@ pub fn source_from_env() -> AudioSource {
     }
 }
 
+/// `RBLEACH_AUDIO_SOURCE` 是否被显式设置（显式 = 用户有明确意图，不能静默改源）
+pub fn source_explicit() -> bool {
+    std::env::var("RBLEACH_AUDIO_SOURCE")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
 fn dtx_enabled() -> bool {
     !matches!(
         std::env::var("RBLEACH_AUDIO_DTX").ok().as_deref(),
@@ -383,7 +390,15 @@ pub fn start_capture_with(
                     })
                 }
                 Err(e) => {
-                    warn!("系统声音采集不可用（{e:#}），回退麦克风");
+                    // 显式要求系统声音（RBLEACH_AUDIO_SOURCE=system）时，失败必须报错：
+                    // 静默切成麦克风会让"要系统声音"的用户以为采到了系统声音（隐私/听感都不对）。
+                    if source_explicit() {
+                        return Err(anyhow!(
+                            "系统声音采集失败（{e:#}）；不会静默改用麦克风。\
+                             如需麦克风请显式设置 RBLEACH_AUDIO_SOURCE=mic，或设 off 关闭音频"
+                        ));
+                    }
+                    warn!("系统声音采集不可用（{e:#}），回退麦克风（未显式指定 RBLEACH_AUDIO_SOURCE）");
                     let mic = AudioCapture::start(sink, codec)?;
                     Ok(AudioCaptureHandle {
                         codec,
