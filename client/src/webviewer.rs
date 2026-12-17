@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::protocol::{ControlMsg, WsMsg};
 use crate::rbf1::{self, DEFAULT_MAX_FRAME, KIND_VIDEO};
@@ -65,13 +65,34 @@ pub fn spawn(
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(video::SEND_QUEUE_CAP);
     let stats = Arc::new(video::Stats::new(video::DEFAULT_BITRATE));
     let cap = video::spawn_capture_supervisor(tx, fps, stats.clone());
+
+    // RBF1 音频（契约 §6）：48kHz 双声道 s16le，20ms 一帧，seq 与视频独立。
+    // 采集侧复用与 DataChannel 完全相同的管线，只是把 sink 换成 PCM 通道。
+    let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<u8>>(16);
+    let audio_cap = crate::audio::start_capture_with(
+        crate::audio::AudioSink::Pcm48Stereo(pcm_tx.clone()),
+        crate::audio_codec::Codec::Pcm48Stereo,
+        crate::audio::source_from_env(),
+    );
+    match &audio_cap {
+        Ok(h) => info!(
+            "🎧 RBF1 音频已启用（48kHz 2ch s16le，源={}）",
+            h.source.name()
+        ),
+        Err(e) => warn!("RBF1 音频不可用，仅推视频: {e:#}"),
+    }
+    // 无论采集是否成功都保留一个发送端，避免 recv 立刻返回 None 导致退出
+    let pcm_hold = pcm_tx;
     let dropped = Arc::new(AtomicU64::new(0));
     let dropped_task = dropped.clone();
     let stats_task = stats.clone();
 
     let task = tokio::spawn(async move {
-        // 采集句柄必须活到任务结束，否则采集线程会被回收
+        // 句柄必须活到任务结束，否则采集线程会被回收
         let _cap = cap;
+        let _audio = audio_cap;
+        let _pcm_hold = pcm_hold;
+        let mut audio_seq: u32 = 0;
         let mut seq: u32 = 0;
         let mut sent: u64 = 0;
         let mut last = Instant::now();
@@ -95,13 +116,40 @@ pub fn spawn(
                         payload: msg.to_json(),
                     });
                 }
+                pcm = pcm_rx.recv() => {
+                    let Some(pcm) = pcm else { break };
+                    // 一帧 20ms（960 样点 × 2 声道 × 2 字节 = 3840 B），远小于 256KiB，单片即发
+                    let frags = rbf1::fragment(
+                        audio_seq,
+                        rbf1::KIND_AUDIO,
+                        false,
+                        now_ms(),
+                        crate::audio_codec::OPUS_SAMPLE_RATE as u16,
+                        2,
+                        &pcm,
+                        DEFAULT_MAX_FRAME,
+                    );
+                    if ws_tx.capacity() < frags.len() {
+                        continue;
+                    }
+                    let mut ok = true;
+                    for f in frags {
+                        if ws_tx.try_send(f).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        audio_seq = audio_seq.wrapping_add(1);
+                    }
+                }
                 got = rx.recv() => {
                     let Some(payload) = got else { break };
                     // 队列里是 `[1B key][Annex-B]`
                     let Some((key, au)) = crate::session::split_key_prefix(payload) else {
                         continue;
                     };
-                    let (w, h) = rbf1::au_dimensions(au);
+                    let (w, h) = rbf1::au_dimensions(&au);
                     let frags = rbf1::fragment(
                         seq,
                         KIND_VIDEO,

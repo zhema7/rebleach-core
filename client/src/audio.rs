@@ -93,19 +93,42 @@ fn dtx_enabled() -> bool {
 // ============================================================
 // 发送管道：编码后的 DC 载荷 → DataChannel
 // ============================================================
+/// 音频输出汇：把"编码后的字节"送去哪里从 DataChannel 里解耦出来。
+///
+/// - [`AudioSink::Dc`]：WebRTC 主控端，行为与之前完全一致（独立 "audio" DC）；
+/// - [`AudioSink::Pcm48Stereo`]：Web 查看端（RBF1），只收裸 s16le PCM，
+///   由 `webviewer` 打 22 字节 RBF1 头后走信令 WS。
+#[derive(Clone)]
+pub enum AudioSink {
+    /// WebRTC 主控端
+    Dc(Arc<RTCDataChannel>),
+    /// Web 查看端：48kHz 双声道 s16le，20ms 一帧
+    Pcm48Stereo(tokio::sync::mpsc::Sender<Vec<u8>>),
+}
+
 /// 有界队列 + 丢弃新帧：音频宁可丢一帧，也不能让采集线程被网络反压卡住
 struct EncoderPipe {
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 }
 
 impl EncoderPipe {
-    fn new(dc: Arc<RTCDataChannel>) -> Self {
+    fn new(sink: AudioSink) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
         tokio::spawn(async move {
             while let Some(bytes) = rx.recv().await {
-                let payload = bytes::Bytes::from(bytes);
-                if dc.send(&payload).await.is_err() {
-                    break;
+                match &sink {
+                    AudioSink::Dc(dc) => {
+                        let payload = bytes::Bytes::from(bytes);
+                        if dc.send(&payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    AudioSink::Pcm48Stereo(out) => {
+                        // 满则丢这一帧（20ms 后还有下一帧），绝不反压采集线程
+                        if out.try_send(bytes).is_err() {
+                            continue;
+                        }
+                    }
                 }
             }
             info!("🔈 音频发送任务结束");
@@ -207,7 +230,8 @@ impl EncoderState {
 
     fn emit(&mut self, frame: &[i16], pipe: &EncoderPipe) {
         match self.codec {
-            Codec::Pcm16 => {
+            Codec::Pcm16 | Codec::Pcm48Stereo => {
+                // 裸 s16le：Pcm16 是 16k mono（DC），Pcm48Stereo 是 48k 双声道（RBF1）
                 let bytes = audio_codec::pcm_to_bytes(frame);
                 self.bytes += bytes.len() as u64;
                 self.frames += 1;
@@ -328,10 +352,20 @@ pub fn start_capture(
     codec: Codec,
     source: AudioSource,
 ) -> Result<AudioCaptureHandle> {
+    start_capture_with(AudioSink::Dc(dc), codec, source)
+}
+
+/// 与 [`start_capture`] 相同，但输出汇可以是 DataChannel（WebRTC 主控端）
+/// 或 RBF1（Web 查看端）。降级链（系统声音 → 麦克风）完全一致。
+pub fn start_capture_with(
+    sink: AudioSink,
+    codec: Codec,
+    source: AudioSource,
+) -> Result<AudioCaptureHandle> {
     match source {
         AudioSource::Off => Err(anyhow!("音频采集已被配置关闭（RBLEACH_AUDIO_SOURCE=off）")),
         AudioSource::System => {
-            let pipe = EncoderPipe::new(dc.clone());
+            let pipe = EncoderPipe::new(sink.clone());
             let mut state = EncoderState::new(codec);
             match audio_loopback::start(move |pcm, fmt| {
                 state.push(pcm, fmt.sample_rate, fmt.channels, &pipe);
@@ -350,7 +384,7 @@ pub fn start_capture(
                 }
                 Err(e) => {
                     warn!("系统声音采集不可用（{e:#}），回退麦克风");
-                    let mic = AudioCapture::start(dc, codec)?;
+                    let mic = AudioCapture::start(sink, codec)?;
                     Ok(AudioCaptureHandle {
                         codec,
                         source: AudioSource::Microphone,
@@ -360,7 +394,7 @@ pub fn start_capture(
             }
         }
         AudioSource::Microphone => {
-            let mic = AudioCapture::start(dc, codec)?;
+            let mic = AudioCapture::start(sink, codec)?;
             Ok(AudioCaptureHandle {
                 codec,
                 source: AudioSource::Microphone,
@@ -381,7 +415,7 @@ unsafe impl Send for AudioCapture {}
 unsafe impl Sync for AudioCapture {}
 
 impl AudioCapture {
-    fn start(dc: Arc<RTCDataChannel>, codec: Codec) -> Result<Self> {
+    fn start(sink: AudioSink, codec: Codec) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_input_device()
@@ -397,7 +431,7 @@ impl AudioCapture {
             config.sample_format()
         );
 
-        let pipe = Arc::new(EncoderPipe::new(dc));
+        let pipe = Arc::new(EncoderPipe::new(sink));
         let mut state = EncoderState::new(codec);
         let pipe_cb = pipe.clone();
         let stream = device
@@ -426,7 +460,7 @@ impl Drop for AudioCapture {
 // ============================================================
 /// 播放缓冲：DC 接收线程往里推（已重采样成设备格式），cpal 输出回调从中取
 #[derive(Clone)]
-pub struct AudioSink {
+pub struct PlaybackBuffer {
     buf: Arc<Mutex<VecDeque<i16>>>,
     /// 播放设备采样率
     rate: u32,
@@ -436,7 +470,7 @@ pub struct AudioSink {
     rs: Arc<Mutex<Option<audio_codec::StreamingResampler>>>,
 }
 
-impl AudioSink {
+impl PlaybackBuffer {
     pub fn new(rate: u32, channels: u16) -> Self {
         Self {
             buf: Arc::new(Mutex::new(VecDeque::with_capacity(rate as usize))),
@@ -516,7 +550,7 @@ impl AudioSink {
 
 pub struct AudioPlayback {
     stream: Stream,
-    sink: AudioSink,
+    sink: PlaybackBuffer,
 }
 
 unsafe impl Send for AudioPlayback {}
@@ -540,7 +574,7 @@ impl AudioPlayback {
             config.sample_format()
         );
 
-        let sink = AudioSink::new(sample_rate, channels);
+        let sink = PlaybackBuffer::new(sample_rate, channels);
         let buf = sink.buf.clone();
         let stream = device
             .build_output_stream(
@@ -560,7 +594,7 @@ impl AudioPlayback {
         Ok(Self { stream, sink })
     }
 
-    pub fn sink(&self) -> &AudioSink {
+    pub fn sink(&self) -> &PlaybackBuffer {
         &self.sink
     }
 }
@@ -576,7 +610,7 @@ impl Drop for AudioPlayback {
 pub struct AudioReceiver {
     /// 仅作保活：drop 即停止播放流
     _playback: AudioPlayback,
-    sink: AudioSink,
+    sink: PlaybackBuffer,
     dec: Option<audio_codec::OpusDecoder>,
     opus_failed: bool,
     last_seq: Option<u8>,
@@ -616,6 +650,12 @@ impl AudioReceiver {
                 self.sink.push_raw(&pcm, audio_codec::PCM_SAMPLE_RATE, 1);
             }
             Codec::Opus => self.feed_opus(frame.header.seq, frame.payload),
+            // RBF1 专用格式不会走 DC；若真的收到，按 48k 双声道直放
+            Codec::Pcm48Stereo => {
+                let pcm = audio_codec::bytes_to_pcm(frame.payload);
+                self.sink
+                    .push_raw(&pcm, audio_codec::OPUS_SAMPLE_RATE, 2);
+            }
         }
     }
 
@@ -741,7 +781,7 @@ fn resample_to_16k_mono(data: &[i16], src_rate: u32, src_ch: u16) -> Vec<i16> {
 
 /// 主控端：把 DC 收到的二进制帧（裸 PCM）解析成 i16 并推入播放缓冲。
 /// 注意：带 `AFOP` 头的 Opus 包应走 `AudioReceiver`，这里只处理兼容路径。
-pub fn feed_playback(sink: &AudioSink, data: &[u8]) {
+pub fn feed_playback(sink: &PlaybackBuffer, data: &[u8]) {
     if data.len() % 2 != 0 {
         warn!("音频数据长度非偶数，丢弃");
         return;
@@ -754,8 +794,8 @@ pub fn feed_playback(sink: &AudioSink, data: &[u8]) {
 mod tests {
     use super::*;
 
-    fn test_sink(rate: u32, ch: u16) -> AudioSink {
-        AudioSink::new(rate, ch)
+    fn test_sink(rate: u32, ch: u16) -> PlaybackBuffer {
+        PlaybackBuffer::new(rate, ch)
     }
 
     #[test]

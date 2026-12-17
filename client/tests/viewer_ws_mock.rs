@@ -130,6 +130,20 @@ fn rbf1(seq: u32, key: bool, more: bool, ts: u64, w: u16, h: u16, payload: &[u8]
     v
 }
 
+/// 通用 RBF1 帧（视频/音频共用头）
+fn rbf1_kind(kind: u8, seq: u32, w: u16, h: u16, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(HEADER_LEN + payload.len());
+    v.extend_from_slice(b"RBF1");
+    v.push(kind);
+    v.push(0);
+    v.extend_from_slice(&seq.to_be_bytes());
+    v.extend_from_slice(&1000u64.to_be_bytes());
+    v.extend_from_slice(&w.to_be_bytes());
+    v.extend_from_slice(&h.to_be_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
 /// 从 MP4 的 mdat 里按顺序取出所有 NAL（每个 NAL 前是 4 字节长度前缀）。
 ///
 /// 录制端把每个 NAL 都写成带长度前缀的记录（SPS/PPS 同时进 avcC），
@@ -215,12 +229,23 @@ async fn mock_ws_viewer_reassembles_rbf1_and_muxes_mp4() {
     let f0a = f0[..2048].to_vec();
     let f0b = f0[2048..].to_vec();
 
+    // 两帧音频：s16le 交织，20ms @48k 双声道 = 960*2*2 = 3840 字节
+    let audio: Vec<Vec<u8>> = (0..2u8)
+        .map(|i| {
+            (0..1920u32)
+                .flat_map(|n| ((n as i16).wrapping_mul(13).wrapping_add(i as i16)).to_le_bytes())
+                .collect::<Vec<u8>>()
+        })
+        .collect();
+    assert_eq!(audio[0].len(), 3840);
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     let expected = vec![f0.clone(), f1.clone(), f2.clone()];
     let server = tokio::spawn({
         let expected = expected.clone();
+        let audio = audio.clone();
         async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -269,7 +294,15 @@ async fn mock_ws_viewer_reassembles_rbf1_and_muxes_mp4() {
             ))
             .await
             .unwrap();
-            // 5) 留出时间让客户端收帧与录制线程落盘，然后断开
+            // 5) 两帧 RBF1 音频（kind=1，48kHz 2ch，20ms=3840B，seq 独立从 0 开始）
+            for (i, pcm) in audio.iter().enumerate() {
+                ws.send(Message::Binary(
+                    rbf1_kind(1, i as u32, 48000, 2, pcm).into(),
+                ))
+                .await
+                .unwrap();
+            }
+            // 6) 留出时间让客户端收帧与录制线程落盘，然后断开
             tokio::time::sleep(Duration::from_millis(400)).await;
             let _ = ws.close(None).await;
         }
@@ -288,12 +321,21 @@ async fn mock_ws_viewer_reassembles_rbf1_and_muxes_mp4() {
     let rec_sink = rec.clone();
     let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
     let seen_sink = seen.clone();
+    let seen_audio = Arc::new(std::sync::Mutex::new(Vec::<(u16, u16, Vec<u8>)>::new()));
+    let seen_audio_sink = seen_audio.clone();
     let sink: ViewerSink = Arc::new(move |ev: ViewerEvent| match ev {
         ViewerEvent::Video { key, ts_ms, data } => {
             seen_sink.lock().unwrap().push(data.clone());
             rec_sink.video(key, ts_ms, data);
         }
-        ViewerEvent::Audio(_) => {}
+        ViewerEvent::Audio {
+            rate,
+            channels,
+            data,
+        } => {
+            seen_audio_sink.lock().unwrap().push((rate, channels, data.clone()));
+            rec_sink.audio_pcm(rate, channels, data);
+        }
         ViewerEvent::Status(_) => {}
         ViewerEvent::Ended(_) => rec_sink.session_end(),
     });
@@ -353,6 +395,52 @@ async fn mock_ws_viewer_reassembles_rbf1_and_muxes_mp4() {
     );
     for (i, (got, exp)) in nals.iter().zip(want.iter()).enumerate() {
         assert_eq!(got, exp, "第 {i} 个 NAL 应逐字节一致");
+    }
+
+    // —— 3) RBF1 音频：重组一致 + WAV 头按帧头格式 ——
+    let got_audio = seen_audio.lock().unwrap().clone();
+    assert_eq!(got_audio.len(), 2, "应收到 2 帧音频");
+    for (i, (rate, ch, data)) in got_audio.iter().enumerate() {
+        assert_eq!((*rate, *ch), (48000, 2), "音频帧头应带采样率与声道数");
+        assert_eq!(data, &audio[i], "音频负载必须逐字节一致");
+        assert_eq!(data.len(), 3840, "20ms @48k 2ch = 3840 字节");
+    }
+    assert_eq!(
+        stats.audio_packets.load(Ordering::Relaxed),
+        2,
+        "两帧音频都应落盘"
+    );
+    // 无 opus feature 时按契约写 WAV(s16le)
+    let wav_path = std::fs::read_dir(&out)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|x| x.to_str()) == Some("wav"));
+    if let Some(p) = wav_path {
+        let wav = std::fs::read(&p).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 2, "声道数");
+        assert_eq!(
+            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+            48_000,
+            "采样率"
+        );
+        assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16, "位深");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(
+            u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize,
+            2 * 3840,
+            "data 长度应为两帧之和"
+        );
+    } else {
+        // 启用了 opus feature 的构建写 .ogg，此处只校验存在性
+        let ogg = std::fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("ogg"));
+        assert!(ogg, "应有音轨产物（wav 或 ogg）");
     }
 
     // 清理

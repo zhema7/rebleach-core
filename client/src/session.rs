@@ -2096,8 +2096,13 @@ pub enum ViewerEvent {
         ts_ms: u32,
         data: Vec<u8>,
     },
-    /// audio DC 原始消息（AFOP Opus 包或裸 PCM，由录制端按协商格式落盘）
-    Audio(Vec<u8>),
+    /// 音频帧。RBF1（Web 查看端）为 s16le 交织 PCM，`rate`/`channels` 取自帧头；
+    /// `rate == 0` 表示旧 DataChannel 的 AFOP Opus / 16k mono 裸 PCM（由落盘端自行判断）。
+    Audio {
+        rate: u16,
+        channels: u16,
+        data: Vec<u8>,
+    },
     /// 会话结束（重连耗尽或对端结束）
     Ended(String),
 }
@@ -2415,7 +2420,11 @@ async fn viewer_session_once(
                                     data: f.data,
                                 });
                             } else {
-                                sink(ViewerEvent::Audio(f.data));
+                                sink(ViewerEvent::Audio {
+                                    rate: f.w_or_rate,
+                                    channels: f.h_or_ch,
+                                    data: f.data,
+                                });
                             }
                         }
                     }

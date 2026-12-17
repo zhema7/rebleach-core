@@ -99,6 +99,9 @@ windows = { version = "0.62", optional = true, features = [
     # WASAPI loopback（系统声音采集）：IAudioClient / IMMDeviceEnumerator / CoCreateInstance
     "Win32_Media_Audio",
     "Win32_System_Com",
+    # IMMDevice::Activate 需要 PROPVARIANT（0.62 起按 feature 门控）
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
     # Media Foundation（--features hw-h264 时才实际使用；常驻启用不产生额外依赖）
     "Win32_Media_MediaFoundation",
     "Win32_System_WinRT_Direct3D11",

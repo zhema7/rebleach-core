@@ -174,7 +174,8 @@ impl Frame {
 /// - 单片（`MORE=0`）直接出帧，不进缓冲。
 #[derive(Debug, Default)]
 pub struct Assembler {
-    pending: Option<Pending>,
+    /// 按 kind 分开累积：视频与音频的 seq 各自独立，交错到达是常态
+    pending: [Option<Pending>; 2],
     frames: u64,
     incomplete: u64,
     invalid: u64,
@@ -214,17 +215,18 @@ impl Assembler {
             self.invalid += 1;
             return None;
         };
+        let slot = (h.kind as usize).min(1);
         if h.more() {
-            match &mut self.pending {
+            match &mut self.pending[slot] {
                 Some(p) if p.seq == h.seq => {
                     p.data.extend_from_slice(payload);
                     return None;
                 }
                 _ => {
-                    if self.pending.is_some() {
+                    if self.pending[slot].is_some() {
                         self.incomplete += 1;
                     }
-                    self.pending = Some(Pending {
+                    self.pending[slot] = Some(Pending {
                         seq: h.seq,
                         data: payload.to_vec(),
                     });
@@ -232,8 +234,8 @@ impl Assembler {
                 }
             }
         }
-        // MORE=0：收尾
-        let mut data = match self.pending.take() {
+        // MORE=0：收尾（只收同 kind 的 pending，另一条流不受影响）
+        let mut data = match self.pending[slot].take() {
             Some(p) if p.seq == h.seq => p.data,
             Some(_) => {
                 self.incomplete += 1;
@@ -254,10 +256,12 @@ impl Assembler {
         })
     }
 
-    /// 连接结束时调用：丢弃残缺帧
+    /// 连接结束时调用：丢弃两条流各自的残缺帧
     pub fn flush(&mut self) {
-        if self.pending.take().is_some() {
-            self.incomplete += 1;
+        for slot in 0..2 {
+            if self.pending[slot].take().is_some() {
+                self.incomplete += 1;
+            }
         }
     }
 }
@@ -389,6 +393,33 @@ mod tests {
         a.flush();
         assert_eq!(a.incomplete(), 2);
         assert_eq!(a.frames(), 0);
+    }
+
+    #[test]
+    fn audio_frames_do_not_break_a_fragmented_video_frame() {
+        // 视频 seq=5 两片之间插入音频 seq=0 单片：两条流 seq 独立，互不干扰
+        let au: Vec<u8> = (0..6000u32).map(|i| (i % 251) as u8).collect();
+        let parts = fragment(5, KIND_VIDEO, true, 10, 640, 360, &au, HEADER_LEN + 2000);
+        assert_eq!(parts.len(), 3);
+        let audio = fragment(0, KIND_AUDIO, false, 11, 48000, 2, &[0u8; 3840], DEFAULT_MAX_FRAME);
+        let mut a = Assembler::new();
+        let mut video = None;
+        let mut audios = 0;
+        for (i, p) in parts.iter().enumerate() {
+            // 每片视频之间插一帧音频
+            if let Some(f) = a.push(&audio[0]) {
+                assert_eq!(f.kind, KIND_AUDIO);
+                audios += 1;
+            }
+            if let Some(f) = a.push(p) {
+                video = Some(f);
+            }
+            let _ = i;
+        }
+        let v = video.expect("视频应完整重组");
+        assert_eq!(v.data, au);
+        assert_eq!(audios, 3);
+        assert_eq!(a.incomplete(), 0, "音频不该打断视频分片");
     }
 
     #[test]

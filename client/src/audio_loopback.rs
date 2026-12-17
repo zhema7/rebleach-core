@@ -37,8 +37,8 @@ mod imp {
     use anyhow::{Context, Result, anyhow};
     use tracing::{info, warn};
     use windows::Win32::Media::Audio::{
-        AUDCLNT_SHAREMODE, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, EDataFlow,
-        ERole, MMDeviceEnumerator, WAVEFORMATEX,
+        AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, IAudioCaptureClient, IAudioClient, IMMDevice,
+        IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -216,10 +216,10 @@ mod imp {
             let mut discontinuity_logged = false;
             let mut silent_logged = false;
             while !stop.load(Ordering::Relaxed) {
-                let mut available: u32 = 0;
-                if let Err(e) = unsafe { self.capture.GetNextPacketSize(&mut available) } {
-                    return Err(anyhow!("GetNextPacketSize 失败: {}", classify(&e)));
-                }
+                let available: u32 = match unsafe { self.capture.GetNextPacketSize() } {
+                    Ok(v) => v,
+                    Err(e) => return Err(anyhow!("GetNextPacketSize 失败: {}", classify(&e))),
+                };
                 if available == 0 {
                     // loopback 无数据时 WASAPI 不会阻塞，按 10ms 轮询（CPU 占用可忽略）
                     std::thread::sleep(Duration::from_millis(10));
@@ -261,10 +261,10 @@ mod imp {
                         return Err(anyhow!("ReleaseBuffer 失败: {}", classify(&e)));
                     }
                     sink(&buf, self.format);
-                    let mut more: u32 = 0;
-                    if let Err(e) = unsafe { self.capture.GetNextPacketSize(&mut more) } {
-                        return Err(anyhow!("GetNextPacketSize 失败: {}", classify(&e)));
-                    }
+                    let more: u32 = match unsafe { self.capture.GetNextPacketSize() } {
+                        Ok(v) => v,
+                        Err(e) => return Err(anyhow!("GetNextPacketSize 失败: {}", classify(&e))),
+                    };
                     if more == 0 {
                         break;
                     }
@@ -327,7 +327,7 @@ mod imp {
 
             // 1) 默认渲染设备优先
             let mut reasons: Vec<String> = Vec::new();
-            if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(EDataFlow::eRender, ERole::eConsole) {
+            if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
                 match init_device(&dev) {
                     Ok(opened) => return Ok(opened),
                     Err(e) => reasons.push(format!("默认设备: {e}")),
@@ -338,7 +338,7 @@ mod imp {
 
             // 2) 其余渲染设备（默认设备被独占时的兜底）
             let collection = enumerator
-                .EnumAudioEndpoints(EDataFlow::eRender, DEVICE_STATE_ACTIVE)
+                .EnumAudioEndpoints(eRender, DEVICE_STATE(DEVICE_STATE_ACTIVE))
                 .map_err(|e| anyhow!("枚举音频输出设备失败: {}", classify(&e)))?;
             let count = collection.GetCount().unwrap_or(0);
             for i in 0..count {
@@ -375,7 +375,7 @@ mod imp {
 
             // 先按设备原生混音格式初始化（loopback 必须共享模式）
             let mut init = client.Initialize(
-                AUDCLNT_SHAREMODE::AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_SHAREMODE_SHARED,
                 STREAMFLAGS_LOOPBACK,
                 BUFFER_DURATION_HNS,
                 0,
@@ -418,7 +418,7 @@ mod imp {
                     }
                 );
                 init = client.Initialize(
-                    AUDCLNT_SHAREMODE::AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_SHAREMODE_SHARED,
                     STREAMFLAGS_LOOPBACK,
                     BUFFER_DURATION_HNS,
                     0,

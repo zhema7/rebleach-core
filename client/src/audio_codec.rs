@@ -46,6 +46,10 @@ pub enum Codec {
     Pcm16,
     /// Opus（带 AFOP 头）
     Opus,
+    /// RBF1（Web 查看端）：48kHz 双声道 s16le 裸 PCM，20ms 一帧（3840 字节）
+    ///
+    /// 只用于 WebViewer 的 WS 推流，不进 DataChannel，也不参与能力协商。
+    Pcm48Stereo,
 }
 
 impl Codec {
@@ -53,19 +57,24 @@ impl Codec {
         match self {
             Codec::Opus => OPUS_SAMPLE_RATE,
             Codec::Pcm16 => PCM_SAMPLE_RATE,
+            Codec::Pcm48Stereo => OPUS_SAMPLE_RATE,
         }
     }
 
     pub fn channels(self) -> u16 {
-        // 会话内固定单声道：系统声音做远程听感足够，且省一半码率；
-        // 立体声留给后续（flags 里已预留位）。
-        1
+        // DC 链路固定单声道（系统声音做远程听感足够，且省一半码率）；
+        // RBF1 按服务端契约 §6 走双声道。
+        match self {
+            Codec::Pcm48Stereo => 2,
+            _ => 1,
+        }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Codec::Opus => "opus",
             Codec::Pcm16 => "pcm16",
+            Codec::Pcm48Stereo => "pcm48-stereo",
         }
     }
 }

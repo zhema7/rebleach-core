@@ -5,7 +5,8 @@
 //   被控端收到 `Incoming{viewer:true}` 后只在 WS 上推 RBF1 媒体帧，**不建 WebRTC**。
 // - 本端没有任何输入/控制消息的发送路径（上行只有 hello/ping/request_keyframe）。
 // - 断线重连：票据一次性，一旦进入过会话就必须重新拉票，因此断开后本端封段退出。
-// - 视频 H.264 直接封 MP4（不转码），音频按协商格式写 Ogg Opus / WAV，支持分段。
+// - 视频 H.264 直接封 MP4（不转码，**MP4 内只有视频轨**）；音频单独成文件
+//   （RBF1 的 48k/2ch s16le：有 opus feature → Ogg Opus，否则原样 WAV），支持分段。
 // - 录制在独立线程：磁盘慢/写失败只丢帧并计数，不影响主会话；
 //   （建立连接阶段的瞬时错误仍按 2/4/8/16/30/60s 退避重试。）
 //
@@ -64,6 +65,7 @@ fn print_help() {
            --target <device-id>      被控端设备 ID（必填）\n\
            --ticket <token>          服务端签发的 mode:record 一次性票据（?ticket= 升级 /ws）\n\
            --out <dir>               录制输出目录（默认 ./recordings）\n\
+                                     产物：rec-*.mp4（仅视频轨）+ rec-*.wav/.ogg（音频）\n\
            --segment-secs <n>        单段最长秒数，0=不按时间切（默认 300）\n\
            --segment-mb <n>          单段最大 MB，0=2GiB 上限（默认 0）\n\
            --id <device-id>          录制端自身设备 ID（默认 recorder）\n\
@@ -177,7 +179,11 @@ fn main() -> Result<()> {
         let rec = rec.clone();
         Arc::new(move |ev: ViewerEvent| match ev {
             ViewerEvent::Video { key, ts_ms, data } => rec.video(key, ts_ms, data),
-            ViewerEvent::Audio(data) => rec.audio(data),
+            ViewerEvent::Audio {
+                rate,
+                channels,
+                data,
+            } => rec.audio_pcm(rate, channels, data),
             ViewerEvent::Status(s) => {
                 info!("{s}");
                 rec.audit("status", s);

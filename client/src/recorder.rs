@@ -3,7 +3,10 @@
 //! 设计约束（见 Phase 2 录制契约）：
 //! - **不转码**：H.264 Annex-B 只做 NAL 重打包（Annex-B → AVCC 4 字节长度前缀），
 //!   参数集（SPS/PPS）同时写进 `avcC` 与码流内，播放器/ffmpeg 都能直接解；
-//! - **音频不转码**：Opus 包写成 Ogg Opus，裸 PCM 写成 WAV，与线上格式一致；
+//! - **音频独立成文件**：MP4 **只含视频轨**（不把音频塞进 MP4，避免 Opus-in-MP4 的
+//!   播放器兼容问题与 AAC 转码/专利问题）。RBF1 的 s16le PCM（48k/2ch）在启用 `opus`
+//!   feature 时现场编码成 Ogg Opus，否则原样写 WAV；旧 DataChannel 的 AFOP Opus 包
+//!   直接封装成 Ogg；
 //! - **不阻塞会话**：写盘在独立线程，帧经有界通道投递；通道满即丢帧并计数，
 //!   磁盘抖动绝不会反压 DataChannel；
 //! - **可单测**：容器写入全部是纯结构，Linux 上 `cargo test --no-default-features` 可跑。
@@ -75,8 +78,13 @@ pub enum RecordMsg {
         ts_ms: u32,
         data: Vec<u8>,
     },
-    /// 一个 audio DC 原始消息（AFOP Opus 包或裸 PCM）
-    Audio(Vec<u8>),
+    /// 音频帧。`rate`/`channels` 来自 RBF1 帧头；
+    /// 旧 DataChannel 路径传 0/0（AFOP Opus 包或 16k mono 裸 PCM，由落盘端自行判断）。
+    Audio {
+        data: Vec<u8>,
+        rate: u16,
+        channels: u16,
+    },
     /// 会话断开：收尾当前分段，等下一个关键帧开新段
     SessionEnd,
     /// 审计事件（写 audit.jsonl）
@@ -136,8 +144,22 @@ impl Recorder {
         }
     }
 
+    /// 旧 DataChannel 音频包（AFOP Opus 或 16k mono 裸 PCM）
     pub fn audio(&self, data: Vec<u8>) {
-        let _ = self.tx.try_send(RecordMsg::Audio(data));
+        let _ = self.tx.try_send(RecordMsg::Audio {
+            data,
+            rate: 0,
+            channels: 0,
+        });
+    }
+
+    /// RBF1 音频帧：s16le 交织 PCM，格式来自帧头（Web 查看端固定 48k/2ch）
+    pub fn audio_pcm(&self, rate: u16, channels: u16, data: Vec<u8>) {
+        let _ = self.tx.try_send(RecordMsg::Audio {
+            data,
+            rate,
+            channels,
+        });
     }
 
     /// 会话断开（断线重连前调用：当前段正常收尾）
@@ -197,8 +219,12 @@ fn writer_thread(cfg: RecordConfig, rx: Receiver<RecordMsg>, stats: Arc<RecordSt
                     }
                 }
             }
-            Ok(RecordMsg::Audio(data)) => {
-                if let Err(e) = state.on_audio(&data, &stats) {
+            Ok(RecordMsg::Audio {
+                data,
+                rate,
+                channels,
+            }) => {
+                if let Err(e) = state.on_audio(&data, rate, channels, &stats) {
                     stats.errors.fetch_add(1, Ordering::Relaxed);
                     warn!("⚠️ 音频写盘失败: {e:#}");
                 }
@@ -304,7 +330,13 @@ impl RecorderState {
         Ok(true)
     }
 
-    fn on_audio(&mut self, data: &[u8], stats: &RecordStats) -> Result<()> {
+    fn on_audio(
+        &mut self,
+        data: &[u8],
+        rate: u16,
+        channels: u16,
+        stats: &RecordStats,
+    ) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
@@ -314,11 +346,20 @@ impl RecorderState {
                 self.begin_stem();
             }
             let stem = self.stem.clone().unwrap_or_else(|| "rec".into());
-            self.audio = Some(AudioSink::open(&self.cfg.out_dir, &stem, data)?);
+            self.audio = Some(AudioSink::open(
+                &self.cfg.out_dir,
+                &stem,
+                data,
+                if rate > 0 {
+                    Some((rate as u32, channels))
+                } else {
+                    None
+                },
+            )?);
         }
         if let Some(a) = self.audio.as_mut() {
             let before = a.bytes();
-            a.push(data)?;
+            a.push(data, rate, channels)?;
             let delta = a.bytes().saturating_sub(before);
             stats.audio_packets.fetch_add(1, Ordering::Relaxed);
             stats.bytes_written.fetch_add(delta, Ordering::Relaxed);
@@ -1031,21 +1072,66 @@ impl Mp4Writer {
 // 音频：Ogg Opus / WAV（按线上格式，不转码）
 // ============================================================
 enum AudioSink {
+    /// AFOP Opus 包直通（旧 DataChannel 路径、本构建启用 opus 时对端发的）
     Ogg(OggOpusWriter),
+    /// 裸 s16le PCM → WAV（无 libopus 时的 RBF1 落盘）
     Wav(WavWriter),
+    /// 裸 s16le PCM → 现场 Opus 编码 → Ogg（启用 `opus` feature 时）
+    OpusEnc {
+        ogg: OggOpusWriter,
+        enc: crate::audio_codec::OpusEncoder,
+        channels: u16,
+        /// 不足一帧（20ms）的余量
+        pending: Vec<i16>,
+    },
 }
 
 impl AudioSink {
-    /// 依据首个包判断格式（`AFOP` 魔数 = Opus，否则按裸 PCM）
-    fn open(dir: &Path, stem: &str, first: &[u8]) -> Result<Self> {
+    /// `hint=Some((rate, channels))`：RBF1 的裸 PCM，格式由帧头给出；
+    /// `None`：旧 DataChannel 包，按 `AFOP` 魔数自行判断。
+    fn open(
+        dir: &Path,
+        stem: &str,
+        first: &[u8],
+        hint: Option<(u32, u16)>,
+    ) -> Result<Self> {
+        if let Some((rate, channels)) = hint {
+            // 有 libopus 就转 Opus/Ogg（体积小），否则按契约直接写 WAV
+            match crate::audio_codec::OpusEncoder::new(channels) {
+                Ok(enc) => {
+                    let path = dir.join(format!("{stem}.ogg"));
+                    info!(
+                        "🎧 音频录制（RBF1 {rate}Hz {channels}ch PCM → Opus/Ogg）→ {}",
+                        path.display()
+                    );
+                    return Ok(AudioSink::OpusEnc {
+                        ogg: OggOpusWriter::create(&path, channels as u8)?,
+                        enc,
+                        channels,
+                        pending: Vec::new(),
+                    });
+                }
+                Err(e) => {
+                    info!(
+                        "🎧 本构建无 Opus 编码器（{e}），RBF1 音频写 WAV（{rate}Hz {channels}ch）"
+                    );
+                }
+            }
+            let path = dir.join(format!("{stem}.wav"));
+            info!(
+                "🎧 音频录制（RBF1 {rate}Hz {channels}ch PCM → WAV）→ {}",
+                path.display()
+            );
+            return Ok(AudioSink::Wav(WavWriter::create(&path, rate, channels)?));
+        }
         let frame = crate::audio_codec::parse_frame(first);
         match frame.header.codec {
             crate::audio_codec::Codec::Opus => {
                 let path = dir.join(format!("{stem}.ogg"));
                 info!("🎧 音频录制（Opus）→ {}", path.display());
-                Ok(AudioSink::Ogg(OggOpusWriter::create(&path)?))
+                Ok(AudioSink::Ogg(OggOpusWriter::create(&path, 1)?))
             }
-            crate::audio_codec::Codec::Pcm16 => {
+            _ => {
                 let path = dir.join(format!("{stem}.wav"));
                 info!("🎧 音频录制（PCM16）→ {}", path.display());
                 Ok(AudioSink::Wav(WavWriter::create(
@@ -1057,10 +1143,10 @@ impl AudioSink {
         }
     }
 
-    fn push(&mut self, data: &[u8]) -> Result<()> {
-        let frame = crate::audio_codec::parse_frame(data);
+    fn push(&mut self, data: &[u8], rate: u16, channels: u16) -> Result<()> {
         match self {
             AudioSink::Ogg(w) => {
+                let frame = crate::audio_codec::parse_frame(data);
                 if !frame.payload.is_empty() {
                     w.push(frame.payload)?;
                 } else {
@@ -1069,7 +1155,39 @@ impl AudioSink {
                 }
                 Ok(())
             }
-            AudioSink::Wav(w) => w.push(frame.payload),
+            AudioSink::Wav(w) => {
+                if rate > 0 {
+                    // RBF1：本身就是 s16le
+                    w.push(data)
+                } else {
+                    w.push(crate::audio_codec::parse_frame(data).payload)
+                }
+            }
+            AudioSink::OpusEnc {
+                ogg,
+                enc,
+                channels: ch,
+                pending,
+            } => {
+                let src_ch = if channels > 0 {
+                    channels as usize
+                } else {
+                    (*ch).max(1) as usize
+                };
+                pending.extend(crate::audio_codec::bytes_to_pcm(data));
+                let frame_len =
+                    crate::audio_codec::frame_samples(crate::audio_codec::OPUS_SAMPLE_RATE)
+                        * src_ch;
+                while pending.len() >= frame_len {
+                    let frame: Vec<i16> = pending.drain(..frame_len).collect();
+                    match enc.encode(&frame) {
+                        Ok(Some(pkt)) => ogg.push(&pkt)?,
+                        Ok(None) => ogg.push_silence(), // DTX：推进时间轴
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1077,6 +1195,7 @@ impl AudioSink {
         match self {
             AudioSink::Ogg(w) => w.bytes,
             AudioSink::Wav(w) => w.bytes,
+            AudioSink::OpusEnc { ogg, .. } => ogg.bytes,
         }
     }
 
@@ -1084,6 +1203,7 @@ impl AudioSink {
         match self {
             AudioSink::Ogg(mut w) => w.finish(),
             AudioSink::Wav(mut w) => w.finish(),
+            AudioSink::OpusEnc { mut ogg, .. } => ogg.finish(),
         }
     }
 }
@@ -1098,7 +1218,7 @@ struct OggOpusWriter {
 }
 
 impl OggOpusWriter {
-    fn create(path: &Path) -> Result<Self> {
+    fn create(path: &Path, channels: u8) -> Result<Self> {
         let f = File::create(path).with_context(|| format!("创建 {} 失败", path.display()))?;
         let mut w = Self {
             file: BufWriter::new(f),
@@ -1110,7 +1230,7 @@ impl OggOpusWriter {
         let mut head = Vec::new();
         head.extend_from_slice(b"OpusHead");
         head.push(1); // version
-        head.push(1); // channel count（会话内固定单声道）
+        head.push(channels.max(1)); // channel count
         push_u16(&mut head, 0); // pre-skip
         push_u32(&mut head, crate::audio_codec::OPUS_SAMPLE_RATE);
         push_u16(&mut head, 0); // output gain
@@ -1670,11 +1790,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// RBF1 裸 PCM（48k/2ch）在无 opus 编码器时必须落成格式正确的 WAV
+    #[cfg(not(feature = "opus"))]
+    #[test]
+    fn rbf1_pcm_audio_writes_wav_with_header_format() {
+        let dir = tmp_dir("wav48");
+        let stats = RecordStats::default();
+        let mut st = RecorderState::new(RecordConfig {
+            out_dir: dir.clone(),
+            segment_secs: 0,
+            segment_bytes: 0,
+            queue_depth: 4,
+        });
+        // 20ms @48k 2ch = 960 样点 × 2ch × 2B = 3840B
+        let pcm = vec![0x11u8; 3840];
+        st.on_audio(&pcm, 48_000, 2, &stats).unwrap();
+        st.on_audio(&pcm, 48_000, 2, &stats).unwrap();
+        let stem = st.stem.clone().expect("音频应先分配段名");
+        st.close_segment("test", &stats, None);
+        let data = std::fs::read(dir.join(format!("{stem}.wav"))).expect("应生成 wav");
+        assert_eq!(&data[..4], b"RIFF");
+        assert_eq!(&data[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes([data[22], data[23]]), 2, "声道数应为 2");
+        assert_eq!(
+            u32::from_le_bytes([data[24], data[25], data[26], data[27]]),
+            48_000,
+            "采样率应取帧头"
+        );
+        assert_eq!(&data[36..40], b"data");
+        assert_eq!(
+            u32::from_le_bytes([data[40], data[41], data[42], data[43]]) as usize,
+            2 * 3840,
+            "data 长度应为两帧 s16le 之和"
+        );
+        assert_eq!(stats.audio_packets.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ogg_opus_writer_emits_bos_and_granules() {
         let dir = tmp_dir("ogg");
         let path = dir.join("a.ogg");
-        let mut w = OggOpusWriter::create(&path).unwrap();
+        let mut w = OggOpusWriter::create(&path, 1).unwrap();
         for _ in 0..3 {
             w.push(&[0xf8, 0xff, 0xfe]).unwrap();
         }
