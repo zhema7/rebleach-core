@@ -699,8 +699,16 @@ pub fn inventory(
 // ============================================================
 
 /// 生成一把 ed25519 密钥，返回 (私钥 OpenSSH 格式, 公钥 OpenSSH 格式)
+#[cfg(all(feature = "desktop", windows))]
 pub fn generate_keypair(comment: &str) -> Result<(String, String)> {
     crate::sshd_impl::generate_keypair_openssh(comment)
+}
+
+/// 非 Windows 桌面构建（含 Linux CI 的 `--no-default-features`）没有内置 SSH 服务端，
+/// 这里给出明确错误而不是编译失败。
+#[cfg(not(all(feature = "desktop", windows)))]
+pub fn generate_keypair(_comment: &str) -> Result<(String, String)> {
+    anyhow::bail!("SSH 密钥生成仅在 Windows 桌面构建可用")
 }
 
 pub fn keygen(device: String, out: Option<PathBuf>, add: bool) -> Result<()> {

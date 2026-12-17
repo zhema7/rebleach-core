@@ -196,6 +196,11 @@ struct Header {
     frag_idx: u16,
     frag_cnt: u16,
     fec: bool,
+    /// 采集时刻（进程启动起的毫秒数），录制端用它做 MP4 时间轴
+    capture_ts_ms: u32,
+    /// 采集宽高（当前发送端填 0，录制端优先从 SPS 解析）
+    w: u16,
+    h: u16,
 }
 
 fn parse_header(msg: &[u8]) -> Option<Header> {
@@ -226,6 +231,9 @@ fn parse_header(msg: &[u8]) -> Option<Header> {
         frag_idx,
         frag_cnt,
         fec,
+        capture_ts_ms: u32::from_le_bytes([msg[10], msg[11], msg[12], msg[13]]),
+        w: u16::from_le_bytes([msg[14], msg[15]]),
+        h: u16::from_le_bytes([msg[16], msg[17]]),
     })
 }
 
@@ -258,6 +266,11 @@ pub struct MediaReassembler {
     pub bytes: u64,
     /// 上一完整帧的到达时刻（用于反馈窗口统计）
     pub last_frame_ms: u64,
+    /// 最近一帧的采集时间戳（发送端 `capture_ts_ms`，录制端做时间轴用）
+    last_capture_ts_ms: u32,
+    /// 最近一帧的采集宽高（发送端可能填 0，见 `media::Header`）
+    last_w: u16,
+    last_h: u16,
     /// 最近一次成功重组的 frame_seq：更旧的分片直接忽略
     last_done: Option<u32>,
     need_keyframe: bool,
@@ -363,6 +376,20 @@ impl MediaReassembler {
         self.frags.resize_with(h.frag_cnt as usize, || None);
         self.repairs.clear();
         self.repairs.resize_with(MAX_FEC_REPAIRS as usize, || None);
+        // 录制端依赖这两项：MP4 时间轴（ts）与编码宽高（w/h，可能为 0 由 SPS 兜底）
+        self.last_capture_ts_ms = h.capture_ts_ms;
+        self.last_w = h.w;
+        self.last_h = h.h;
+    }
+
+    /// 最近一帧的采集时间戳（ms）；没有帧时为 0
+    pub fn last_capture_ts_ms(&self) -> u32 {
+        self.last_capture_ts_ms
+    }
+
+    /// 最近一帧的采集宽高（发送端未填时为 (0, 0)，录制端应回退到 SPS 解析）
+    pub fn last_dimensions(&self) -> (u16, u16) {
+        (self.last_w, self.last_h)
     }
 
     fn store_repair(&mut self, h: &Header, payload: &[u8]) {
@@ -741,5 +768,18 @@ mod tests {
         let cnt = u16::from_le_bytes([repair[8], repair[9]]);
         assert!(frag_idx >= cnt, "修复包的 frag_idx 必须越界，旧端才会忽略");
         assert_eq!(repair[1] & 0x0f & FLAG_FEC, FLAG_FEC);
+    }
+
+    #[test]
+    fn reassembler_exposes_capture_ts_and_dimensions() {
+        // 录制端靠这两个字段建 MP4 时间轴与 avc1 宽高（发送端 w/h 可能为 0）
+        let data = b"frame".to_vec();
+        let msgs = fragment_frame(3, 12345, true, 1920, 1080, &data);
+        let mut r = MediaReassembler::new();
+        assert_eq!(r.last_capture_ts_ms(), 0, "未收帧前应为 0");
+        let out = r.feed(&msgs[0], 1).expect("应重组完成");
+        assert_eq!(out[0], 1);
+        assert_eq!(r.last_capture_ts_ms(), 12345);
+        assert_eq!(r.last_dimensions(), (1920, 1080));
     }
 }

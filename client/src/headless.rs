@@ -162,7 +162,7 @@ pub async fn connect(
             };
             let Ok(m) = serde_json::from_str::<WsMsg>(&text) else { continue };
             match m {
-                WsMsg::Incoming { from, peer_pubkey } => {
+                WsMsg::Incoming { from, peer_pubkey, .. } => {
                     match identity::tofu_check(&tofu_path, &from, &peer_pubkey) {
                         Ok(TofuResult::Pinned) => {
                             info!(

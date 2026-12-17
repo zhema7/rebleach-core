@@ -27,6 +27,13 @@ pub enum WsMsg {
     Incoming {
         from: String,
         peer_pubkey: String,
+        /// 只读查看/录制连接：服务端识别出 `mode:"record"` 的 ticket（或只读授权）时置 true。
+        ///
+        /// 被控端收到 `viewer: true` 后，该路会话只发送音视频，**拒绝一切输入/控制**
+        /// （仅放行 Ping / MediaFeedback / RequestKeyframe / Hello，见 [`viewer_allows`]）。
+        /// `#[serde(default)]`：旧服务端不发该字段 → false，行为与旧版完全一致。
+        #[serde(default)]
+        viewer: bool,
     },
     /// 注册成功后下发的 TURN 临时凭据（TURN REST）
     Turn {
@@ -363,6 +370,26 @@ impl ControlMsg {
     }
 }
 
+// ============================================================
+// viewer / recorder 只读会话：允许的入站控制消息
+// ============================================================
+/// viewer（只读查看 / 录制）会话允许的入站控制消息白名单。
+///
+/// 只有四类：能力协商 `Hello`、保活 `Ping`、媒体接收反馈 `MediaFeedback`、
+/// 关键帧请求 `RequestKeyframe`。其余（键鼠、剪贴板、切屏、画质、电源、终端/文件等）
+/// 一律拒绝——viewer 绝不能向被控端注入任何输入。
+///
+/// 纯函数：被控端在 ctrl/input 通道入口处用同一判据做拒绝，便于单测覆盖。
+pub fn viewer_allows(m: &ControlMsg) -> bool {
+    matches!(
+        m,
+        ControlMsg::Hello { .. }
+            | ControlMsg::Ping { .. }
+            | ControlMsg::MediaFeedback { .. }
+            | ControlMsg::RequestKeyframe
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,5 +663,112 @@ mod tests {
         assert_eq!(role_from_str("Controller"), Role::Controller);
         assert_eq!(role_from_str("controlled"), Role::Controlled);
         assert_eq!(role_from_str("anything"), Role::Controlled);
+    }
+
+    #[test]
+    fn incoming_viewer_flag_defaults_false_and_roundtrips() {
+        // 旧服务端（不带 viewer）：必须解析成 false，行为与旧版一致
+        let old = r#"{"type":"incoming","from":"dev-1","peer_pubkey":"pk"}"#;
+        match serde_json::from_str::<WsMsg>(old).expect("旧服务端消息应可解析") {
+            WsMsg::Incoming { viewer, .. } => assert!(!viewer, "缺省必须是普通控制端"),
+            _ => panic!("unexpected variant"),
+        }
+        // 新服务端：viewer=true 原样保留
+        let new = r#"{"type":"incoming","from":"dev-1","peer_pubkey":"pk","viewer":true}"#;
+        match serde_json::from_str::<WsMsg>(new).expect("新服务端消息应可解析") {
+            WsMsg::Incoming { viewer, .. } => assert!(viewer),
+            _ => panic!("unexpected variant"),
+        }
+        // 序列化时 viewer=false 也不得丢字段（服务端/被控端两端一致）
+        let m = WsMsg::Incoming {
+            from: "dev-1".into(),
+            peer_pubkey: "pk".into(),
+            viewer: true,
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("\"viewer\":true"), "viewer 字段必须出现在 JSON 中: {json}");
+    }
+
+    #[test]
+    fn viewer_rejects_every_input_and_control_message() {
+        // —— 必须放行：只读会话的保活/反馈/关键帧/能力协商 ——
+        for ok in [
+            ControlMsg::Hello {
+                proto: 2,
+                caps: vec!["media-dc".into()],
+            },
+            ControlMsg::Ping { t_ms: 1 },
+            ControlMsg::MediaFeedback {
+                recv_fps: 30.0,
+                lost_frames: 0,
+                goodput_kbps: 2000.0,
+                jitter_ms: 1.0,
+                rtt_ms: 20.0,
+            },
+            ControlMsg::RequestKeyframe,
+        ] {
+            assert!(viewer_allows(&ok), "viewer 应放行 {ok:?}");
+        }
+
+        // —— 必须拒绝：输入注入 ——
+        for bad in [
+            ControlMsg::MouseMove { x: 1, y: 1 },
+            ControlMsg::MouseMoveAbs { x: 1, y: 1 },
+            ControlMsg::MouseDown { b: 0 },
+            ControlMsg::MouseUp { b: 0 },
+            ControlMsg::Wheel { dy: 1 },
+            ControlMsg::KeyDown {
+                k: "a".into(),
+                mods: vec![],
+            },
+            ControlMsg::KeyUp {
+                k: "a".into(),
+                mods: vec![],
+            },
+            ControlMsg::Clipboard { text: "x".into() },
+            // —— 必须拒绝：会话/设备控制 ——
+            ControlMsg::SwitchMonitor { index: 1 },
+            ControlMsg::Refresh,
+            ControlMsg::SetQuality {
+                level: "high".into(),
+                bitrate_kbps: 4000,
+                max_width: 1920,
+            },
+            ControlMsg::SetResolution {
+                width: 1280,
+                height: 720,
+            },
+            ControlMsg::Lock,
+            ControlMsg::Unlock {
+                password: "pw".into(),
+            },
+            ControlMsg::Power {
+                action: "shutdown".into(),
+                delay_secs: 0,
+            },
+            ControlMsg::RestartAgent {
+                soft: false,
+                reason: "x".into(),
+            },
+            ControlMsg::AddVirtualDisplay {
+                count: 1,
+                width: 1920,
+                height: 1080,
+            },
+            ControlMsg::RemoveVirtualDisplay { index: 0 },
+            ControlMsg::FileOffer {
+                name: "a".into(),
+                size: 1,
+                chunks: 1,
+            },
+            ControlMsg::FileChunk {
+                seq: 0,
+                data: "AA".into(),
+            },
+            ControlMsg::FileDone,
+            ControlMsg::FileCancel,
+        ] {
+            assert!(!viewer_allows(&bad), "viewer 必须拒绝 {bad:?}");
+        }
     }
 }

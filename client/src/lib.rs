@@ -25,6 +25,8 @@ mod dc_writer;
 pub mod identity;
 pub mod media;
 pub mod protocol;
+/// 录制端落盘：H.264 直封 MP4（不转码）+ Ogg Opus / WAV + 分段 + 审计（平台中立）
+pub mod recorder;
 pub mod session;
 pub mod term;
 pub mod tunnel;

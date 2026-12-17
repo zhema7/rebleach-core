@@ -230,10 +230,12 @@ pub fn spawn_relay(pin: String) {
                         continue;
                     };
                     // 与正式服务器一致：双向都发 Incoming
+                    // 局域网直连没有 ticket 体系，一律按普通控制端处理（非 viewer）
                     let _ = ctl.tx.send(
                         serde_json::to_string(&WsMsg::Incoming {
                             from: me.id.clone(),
                             peer_pubkey: me.pubkey.clone(),
+                            viewer: false,
                         })
                         .unwrap_or_default(),
                     );
@@ -241,6 +243,7 @@ pub fn spawn_relay(pin: String) {
                         serde_json::to_string(&WsMsg::Incoming {
                             from: ctl.id.clone(),
                             peer_pubkey: ctl.pubkey.clone(),
+                            viewer: false,
                         })
                         .unwrap_or_default(),
                     );

@@ -268,6 +268,7 @@ async fn mini_signaling(listener: TcpListener) -> Result<()> {
                                     serde_json::to_string(&WsMsg::Incoming {
                                         from: from.clone(),
                                         peer_pubkey: from_pk,
+                                        viewer: false,
                                     })
                                     .unwrap_or_default(),
                                 ));
@@ -275,6 +276,7 @@ async fn mini_signaling(listener: TcpListener) -> Result<()> {
                                     serde_json::to_string(&WsMsg::Incoming {
                                         from: target,
                                         peer_pubkey: target_pk,
+                                        viewer: false,
                                     })
                                     .unwrap_or_default(),
                                 ));

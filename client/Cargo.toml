@@ -17,6 +17,12 @@ name = "rebleach-proxy"
 path = "src/bin/proxy.rs"
 required-features = ["desktop"]
 
+# Phase 2：只读录制端（第三个控制端）。
+# 平台中立：不依赖 desktop feature，Linux 上可 `cargo check --no-default-features` 验证。
+[[bin]]
+name = "rebleach-recorder"
+path = "src/bin/recorder.rs"
+
 [lib]
 name = "rebleach_client"
 path = "src/lib.rs"
