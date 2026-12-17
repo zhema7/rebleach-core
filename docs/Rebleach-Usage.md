@@ -203,6 +203,70 @@ Open `http://<host>:8088/admin`. The browser prompts for Basic Auth using `--adm
 
 To revoke access, delete the corresponding grant or public key; the agent removes it within one minute.
 
+### 4.4 Tenants, fleets and API tokens (Phase 1)
+
+The server now ships a small platform layer that lives in the same SQLite file — **no PostgreSQL,
+Redis or OPA**. Upgrading an existing database adds the new columns automatically (`ALTER TABLE`,
+idempotent); legacy rows and the Basic admin are mapped to the `default` tenant.
+
+**Tenants**
+
+| Method | Path | Notes | Scope |
+|---|---|---|---|
+| GET | `/api/v1/tenants` | List (non-admin sees only its own tenant) | any authenticated |
+| POST | `/api/v1/tenants` | Body `{"id"?: "...", "name": "...", "policy"?: {...}}` | admin |
+| GET | `/api/v1/tenants/{id}` | Detail incl. default `policy` | admin or own tenant |
+| PATCH | `/api/v1/tenants/{id}` | Rename / status / default policy | admin |
+| DELETE | `/api/v1/tenants/{id}` | `default` and non-empty tenants are protected | admin |
+
+**Fleets and policy inheritance**
+
+| Method | Path | Notes | Scope |
+|---|---|---|---|
+| GET/POST | `/api/v1/fleets` | List (with `device_count`) / create | devices:read / devices:write |
+| GET/PATCH/DELETE | `/api/v1/fleets/{id}` | Detail / patch (`parent_id:0` makes it a root) / delete | devices:read / devices:write |
+| POST | `/api/v1/fleets/{id}/devices` | Body `{"device_ids":[...]}` | devices:write |
+| DELETE | `/api/v1/fleets/{id}/devices/{device_id}` | Detach a device | devices:write |
+| GET | `/api/v1/fleets/{id}/policy` | Resolved inherited policy | devices:read |
+
+Resolution order: **tenant default → fleet ancestor chain (root to leaf)**, deep-merged. Every row
+from `/api/v1/devices` now also carries `tenant_id` and `fleet_id`.
+
+**Pagination**: `GET /api/v1/devices?limit=&offset=` (`limit` defaults to 100, capped at 500) returns
+`total/limit/offset` in addition to `data`. Without parameters the legacy response shape
+(`{"ok":true,"data":[...]}`) is preserved.
+
+**Sessions and 30-second tickets**
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/api/v1/sessions` | Create (`device_id` required, `controller_id`/`kind` optional) with a policy snapshot |
+| GET | `/api/v1/sessions` | Paginated sessions inside the tenant |
+| GET | `/api/v1/sessions/{id}` | Detail |
+| POST | `/api/v1/sessions/{id}/end` | Idempotent end |
+| POST | `/api/v1/sessions/{id}/ticket` | Issue a single-use ticket |
+
+Tickets are 32 random bytes with a fixed **30 s TTL**, bound to tenant/session/device/subject and
+stored only as a SHA-256 digest; the second consumption fails. A successful `Connect` records a
+session and `SessionEnd` closes it, but **legacy clients do not need to present a ticket**.
+
+**API tokens**
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/api/v1/tokens` | Body `{"name":"...","role":"admin|operator|viewer","scopes":[...],"expires_in_secs":n}` |
+| GET | `/api/v1/tokens` | List (never returns plaintext or hashes) |
+| DELETE | `/api/v1/tokens/{id}` | Revoke immediately |
+
+- Plaintext format `rbt_<id>_<secret>`, shown **once** on creation; only `sha256("<id>:<secret>")` is stored.
+- Authenticate with `Authorization: Bearer rbt_...`; Basic auth keeps working (mapped to the `default` tenant admin).
+- Scopes: `devices:read`, `devices:write`, `sessions:control`, `audit:read`, `admin` (covers everything).
+- Role defaults: `admin`=all, `operator`=devices:read/write + sessions:control + audit:read, `viewer`=devices:read.
+- Expired or revoked tokens return 401; missing scopes return 403.
+
+All existing endpoints (grants / devices / audit / enroll-tokens / ssh-keys / packages) are filtered by
+the caller's tenant.
+
 ---
 
 ## 5. One-click agent installation

@@ -189,6 +189,62 @@ curl -sS -X POST https://signal.example.com/api/v1/ai/audit \
 
 撤权时删除对应 grant 或公钥即可，被控端最迟一分钟后同步移除。
 
+### 4.4 多租户、编队与 API Token（Phase 1）
+
+服务端新增一层平台骨架，全部落在同一个 SQLite 文件里，**不引入 PostgreSQL/Redis/OPA**。旧库升级时自动 `ALTER TABLE` 补列，无需手工迁移；历史数据与 Basic 管理员统一归入 `default` 租户。
+
+**租户（tenants）**
+
+| 方法 | 路径 | 说明 | 所需 scope |
+|---|---|---|---|
+| GET | `/api/v1/tenants` | 租户列表（非 admin 只返回自己） | 任意已鉴权 |
+| POST | `/api/v1/tenants` | 创建租户，body `{"id"?: "...", "name": "...", "policy"?: {...}}` | admin |
+| GET | `/api/v1/tenants/{id}` | 详情（含 `policy`） | admin 或本租户 |
+| PATCH | `/api/v1/tenants/{id}` | 改名称/状态/默认策略 | admin |
+| DELETE | `/api/v1/tenants/{id}` | 删除；`default` 与仍有设备/编队的租户不可删 | admin |
+
+**设备编队（fleets）与策略继承**
+
+| 方法 | 路径 | 说明 | 所需 scope |
+|---|---|---|---|
+| GET/POST | `/api/v1/fleets` | 列表（含 `device_count`）/ 创建 | devices:read / devices:write |
+| GET/PATCH/DELETE | `/api/v1/fleets/{id}` | 详情 / 改名·改父（`parent_id:0` 提升为根）·改策略 / 删除 | devices:read / devices:write |
+| POST | `/api/v1/fleets/{id}/devices` | 批量分配，body `{"device_ids":[...]}` | devices:write |
+| DELETE | `/api/v1/fleets/{id}/devices/{device_id}` | 移出编队 | devices:write |
+| GET | `/api/v1/fleets/{id}/policy` | 解析后的继承策略 | devices:read |
+
+继承顺序：**租户默认策略 → 编队祖先链（根到叶）逐层深合并**，对象递归合并、其余类型覆盖。`/api/v1/devices` 每行新增 `tenant_id`、`fleet_id`。
+
+**分页**：`GET /api/v1/devices?limit=&offset=`，`limit` 默认 100、上限 500，响应额外返回 `total/limit/offset`；不传参数时保持旧响应形状（`{"ok":true,"data":[...]}`），旧管理页与脚本不受影响。
+
+**会话与 30 秒票据**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/v1/sessions` | 建会话（`device_id` 必填，`controller_id`/`kind` 可选），记录策略快照 |
+| GET | `/api/v1/sessions` | 租户内会话分页（`total/limit/offset`） |
+| GET | `/api/v1/sessions/{id}` | 会话详情 |
+| POST | `/api/v1/sessions/{id}/end` | 结束会话（幂等） |
+| POST | `/api/v1/sessions/{id}/ticket` | 签发一次性票据 |
+
+票据为 32 字节随机串，**TTL 固定 30 秒**，绑定 tenant/session/device/subject，库内只存 SHA-256 摘要，消费一次即失效。`Connect` 成功建连时会自动登记会话、`SessionEnd` 时置为 `ended`，但**旧客户端不需要传票据**，建连语义完全不变。
+
+**管理 API Token**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/v1/tokens` | 创建，body `{"name":"...","role":"admin|operator|viewer","scopes":[...],"expires_in_secs":n}` |
+| GET | `/api/v1/tokens` | 列表（不含明文与 hash，含 `status`） |
+| DELETE | `/api/v1/tokens/{id}` | 撤销（立即生效） |
+
+- 明文格式 `rbt_<id>_<secret>`，**只在创建响应里出现一次**，库内仅存 `sha256("<id>:<secret>")`；
+- 鉴权用 `Authorization: Bearer rbt_...`，旧 `Authorization: Basic ...` 行为不变（映射为 `default` 租户 admin）；
+- scopes：`devices:read`、`devices:write`、`sessions:control`、`audit:read`、`admin`（`admin` 覆盖全部）；
+- 角色默认 scopes：`admin`=全部，`operator`=devices:read/write + sessions:control + audit:read，`viewer`=devices:read；显式传 `scopes` 时以显式为准；
+- 过期或撤销后请求返回 401；scope 不足返回 403。
+
+所有既有接口（grants / devices / audit / enroll-tokens / ssh-keys / packages）都按调用方租户过滤，跨租户设备不可见。
+
 ---
 
 ## 五、被控端一键安装

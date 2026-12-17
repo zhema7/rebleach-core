@@ -28,6 +28,8 @@ base64 = "0.22"
 # TURN 临时凭据（TURN REST: HMAC-SHA1）
 hmac = "0.12"
 sha1 = "0.10"
+# API token / 会话票据只存 SHA-256 摘要
+sha2 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 # 安装包下载流式传输
 tokio-util = { version = "0.7", features = ["io"] }

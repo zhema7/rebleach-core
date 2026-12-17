@@ -96,6 +96,9 @@ Low-latency screen, unattended agent, CLI and SSH automation — one protocol fo
 - **Built-in admin pages** under `/admin` for devices, grants, packages, audit, and access configuration, protected by Basic Auth.
 - **TURN REST ephemeral credentials**: the server signs short-lived TURN accounts with `static-auth-secret`, so long-term
   secrets never reach clients.
+- **Platform skeleton (Phase 1)**: multi-tenancy (`tenants`), fleets with inherited policy (`fleets`), sessions with
+  single-use 30-second tickets, and `rbt_*` API tokens (scopes / expiry / revocation) — all in the same SQLite file,
+  with automatic in-place upgrades of existing databases.
 - Device identities are signed with **Ed25519** key pairs rather than guessable device numbers.
 
 ### Packaging and updates

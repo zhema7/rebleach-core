@@ -9,7 +9,7 @@ use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use clap::Parser;
 use hmac::{Hmac, Mac};
 use parking_lot::{Mutex, RwLock};
@@ -479,7 +479,9 @@ fn db_init(conn: &Connection) -> Result<()> {
             region TEXT,
             busy INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER,
-            last_seen INTEGER
+            last_seen INTEGER,
+            tenant_id TEXT NOT NULL DEFAULT 'default',
+            fleet_id INTEGER
         );
         CREATE TABLE IF NOT EXISTS grants (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -490,6 +492,7 @@ fn db_init(conn: &Connection) -> Result<()> {
             revoked INTEGER NOT NULL DEFAULT 0,
             note TEXT,
             created_at INTEGER,
+            tenant_id TEXT NOT NULL DEFAULT 'default',
             CHECK (start_at < end_at)
         );
         CREATE INDEX IF NOT EXISTS idx_grants_pair
@@ -503,7 +506,8 @@ fn db_init(conn: &Connection) -> Result<()> {
             event TEXT NOT NULL,
             actor TEXT,
             peer TEXT,
-            detail TEXT
+            detail TEXT,
+            tenant_id TEXT NOT NULL DEFAULT 'default'
         );
         CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
         -- 一次性安装令牌：默认 15 分钟、单次使用。
@@ -516,7 +520,8 @@ fn db_init(conn: &Connection) -> Result<()> {
             max_uses INTEGER NOT NULL DEFAULT 1,
             used_count INTEGER NOT NULL DEFAULT 0,
             used_at INTEGER,
-            used_ip TEXT
+            used_ip TEXT,
+            tenant_id TEXT NOT NULL DEFAULT 'default'
         );
         -- 操作员 SSH 公钥：按 controller_id 归属，下发时只按有效 grant 过滤
         CREATE TABLE IF NOT EXISTS ssh_keys (
@@ -525,7 +530,8 @@ fn db_init(conn: &Connection) -> Result<()> {
             pubkey TEXT NOT NULL,
             comment TEXT NOT NULL DEFAULT '',
             created_at INTEGER NOT NULL,
-            revoked INTEGER NOT NULL DEFAULT 0
+            revoked INTEGER NOT NULL DEFAULT 0,
+            tenant_id TEXT NOT NULL DEFAULT 'default'
         );
         CREATE INDEX IF NOT EXISTS idx_ssh_keys_ctrl ON ssh_keys(controller_id);
 
@@ -539,16 +545,77 @@ fn db_init(conn: &Connection) -> Result<()> {
             kind        TEXT NOT NULL,
             payload_json TEXT NOT NULL,
             received_at INTEGER NOT NULL,
+            tenant_id TEXT NOT NULL DEFAULT 'default',
             PRIMARY KEY(stream_id, seq)
         );
         CREATE INDEX IF NOT EXISTS idx_ai_audit_hash ON ai_audit(stream_id, hash);",
     )?;
-    // 旧库升级：SQLite 的 ADD COLUMN 不支持 IF NOT EXISTS，按 PRAGMA 结果补齐
-    let existing: std::collections::HashSet<String> = {
-        let mut stmt = conn.prepare("PRAGMA table_info(devices)")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-        rows.filter_map(|r| r.ok()).collect()
-    };
+    // Phase 1 平台骨架：租户 / 设备编队 / 会话 / 会话票据 / API token。
+    // 全部落在同一个 SQLite 文件里（共享表 + 应用层强制 tenant_id 过滤），
+    // 不引入 PG/RLS，便于单实例平滑升级。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tenants (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            policy_json TEXT NOT NULL DEFAULT '{}',
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS fleets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tenant_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            parent_id INTEGER,
+            policy_json TEXT NOT NULL DEFAULT '{}',
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_fleets_tenant ON fleets(tenant_id);
+        CREATE INDEX IF NOT EXISTS idx_fleets_parent ON fleets(tenant_id, parent_id);
+        -- 会话：Connect 成功时自动登记，SessionEnd 时置 ended
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            controller_id TEXT,
+            kind TEXT NOT NULL DEFAULT 'webrtc',
+            state TEXT NOT NULL DEFAULT 'active',
+            policy_snapshot TEXT NOT NULL DEFAULT '{}',
+            created_at INTEGER NOT NULL,
+            ended_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_tenant ON sessions(tenant_id, device_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions(state, created_at);
+        -- 一次性会话票据：只存 SHA-256 摘要，30s TTL，单次消费
+        CREATE TABLE IF NOT EXISTS session_tickets (
+            token_hash TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            consumed_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_session_tickets_session
+            ON session_tickets(session_id);
+        -- 管理 API token：rbt_<id>_<secret>，只存 hash，支持 scopes/过期/撤销
+        CREATE TABLE IF NOT EXISTS api_tokens (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT '',
+            token_hash TEXT NOT NULL UNIQUE,
+            role TEXT NOT NULL DEFAULT 'viewer',
+            scopes TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            last_used_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_api_tokens_tenant ON api_tokens(tenant_id);",
+    )?;
+    // 旧库升级：SQLite 的 ADD COLUMN 不支持 IF NOT EXISTS，按 PRAGMA 结果补齐。
+    // tenant_id 一律带 DEFAULT 'default'，历史数据自动归入 default 租户。
+    let existing = table_columns(conn, "devices");
     for (col, ty) in [
         ("model", "TEXT"),
         ("os", "TEXT"),
@@ -563,7 +630,398 @@ fn db_init(conn: &Connection) -> Result<()> {
             conn.execute(&format!("ALTER TABLE devices ADD COLUMN {col} {ty}"), [])?;
         }
     }
+    ensure_column(conn, "devices", "tenant_id", "TEXT NOT NULL DEFAULT 'default'")?;
+    ensure_column(conn, "devices", "fleet_id", "INTEGER")?;
+    for table in [
+        "grants",
+        "audit",
+        "enroll_tokens",
+        "ssh_keys",
+        "ai_audit",
+    ] {
+        ensure_column(conn, table, "tenant_id", "TEXT NOT NULL DEFAULT 'default'")?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_devices_tenant ON devices(tenant_id);
+         CREATE INDEX IF NOT EXISTS idx_devices_fleet ON devices(tenant_id, fleet_id);
+         CREATE INDEX IF NOT EXISTS idx_grants_tenant ON grants(tenant_id, controller_id);
+         CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit(tenant_id, ts);
+         CREATE INDEX IF NOT EXISTS idx_enroll_tokens_tenant ON enroll_tokens(tenant_id);
+         CREATE INDEX IF NOT EXISTS idx_ssh_keys_tenant ON ssh_keys(tenant_id, controller_id);",
+    )?;
+    // default 租户必须存在：旧数据与 Basic 管理员都映射到它
+    conn.execute(
+        "INSERT OR IGNORE INTO tenants(id, name, status, policy_json, created_at)
+         VALUES(?1, 'Default', 'active', '{}', ?2)",
+        rusqlite::params![DEFAULT_TENANT, now_epoch() as i64],
+    )?;
     Ok(())
+}
+
+/// 读取表的列名集合（用于幂等 ALTER）
+fn table_columns(conn: &Connection, table: &str) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})"))
+        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1))
+    {
+        set = rows.filter_map(|r| r.ok()).collect();
+    }
+    set
+}
+
+/// 旧库平滑升级：列不存在才 ALTER，重复启动无副作用
+fn ensure_column(conn: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
+    if !table_columns(conn, table).contains(col) {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])?;
+        info!("迁移：{table} 新增列 {col}");
+    }
+    Ok(())
+}
+
+// ============================================================
+// 平台骨架：多租户 / 编队策略 / 会话票据 / API token
+// ============================================================
+/// 历史数据与 Basic 管理员统一落入的租户
+const DEFAULT_TENANT: &str = "default";
+
+/// 会话票据 TTL：一次性、30 秒内必须被消费
+const SESSION_TICKET_TTL_SECS: i64 = 30;
+
+/// 已知 scope 集合（不含隐式含义：admin 覆盖其余全部）
+const KNOWN_SCOPES: &[&str] = &[
+    "devices:read",
+    "devices:write",
+    "sessions:control",
+    "audit:read",
+    "admin",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ApiRole {
+    Admin,
+    Operator,
+    Viewer,
+}
+
+impl ApiRole {
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "admin" => Some(Self::Admin),
+            "operator" => Some(Self::Operator),
+            "viewer" => Some(Self::Viewer),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Operator => "operator",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    /// 未显式指定 scopes 时按角色取默认集合
+    fn default_scopes(self) -> Vec<String> {
+        let v: &[&str] = match self {
+            Self::Admin => KNOWN_SCOPES,
+            Self::Operator => &["devices:read", "devices:write", "sessions:control", "audit:read"],
+            Self::Viewer => &["devices:read"],
+        };
+        v.iter().map(|s| s.to_string()).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthKind {
+    Basic,
+    Bearer,
+}
+
+impl AuthKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Bearer => "bearer",
+        }
+    }
+}
+
+/// 统一鉴权上下文：Basic 管理员与 Bearer token 都收敛成这一份结构。
+/// 所有查询必须带 `tenant_id`，scope 判定只看 `scopes`。
+#[derive(Debug, Clone)]
+struct AuthContext {
+    tenant_id: String,
+    subject: String,
+    role: ApiRole,
+    scopes: Vec<String>,
+    auth_kind: AuthKind,
+}
+
+impl AuthContext {
+    /// Basic 管理员：行为与旧版本完全一致，映射到 default 租户 admin
+    fn basic_admin(user: &str) -> Self {
+        Self {
+            tenant_id: DEFAULT_TENANT.to_string(),
+            subject: user.to_string(),
+            role: ApiRole::Admin,
+            scopes: ApiRole::Admin.default_scopes(),
+            auth_kind: AuthKind::Basic,
+        }
+    }
+
+    fn is_admin(&self) -> bool {
+        self.scopes.iter().any(|s| s == "admin")
+    }
+
+    fn has_scope(&self, scope: &str) -> bool {
+        self.is_admin() || self.scopes.iter().any(|s| s == scope)
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "tenant_id": self.tenant_id,
+            "subject": self.subject,
+            "role": self.role.as_str(),
+            "scopes": self.scopes,
+            "auth_kind": self.auth_kind.as_str(),
+        })
+    }
+}
+
+fn forbidden(msg: impl Into<String>) -> Response {
+    (StatusCode::FORBIDDEN, msg.into()).into_response()
+}
+
+/// scope 不足时返回 403；足够时返回 None
+fn require_scope(auth: &AuthContext, scope: &str) -> Option<Response> {
+    if auth.has_scope(scope) {
+        None
+    } else {
+        Some(forbidden(format!("缺少权限：{scope}")))
+    }
+}
+
+fn require_admin(auth: &AuthContext) -> Option<Response> {
+    if auth.is_admin() {
+        None
+    } else {
+        Some(forbidden("该操作需要 admin 权限"))
+    }
+}
+
+fn sha256_hex(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+/// 解析 `rbt_<id>_<secret>`；格式不合法直接视为无效凭据
+fn parse_api_token(raw: &str) -> Option<(&str, &str)> {
+    let rest = raw.strip_prefix("rbt_")?;
+    let (id, secret) = rest.split_once('_')?;
+    if id.is_empty() || id.len() > 64 || secret.len() < 16 || secret.len() > 256 {
+        return None;
+    }
+    let ok = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric());
+    if !ok(id) || !ok(secret) {
+        return None;
+    }
+    Some((id, secret))
+}
+
+/// 入库形式：sha256("<id>:<secret>")，库内不保存任何可还原的明文
+fn api_token_hash(id: &str, secret: &str) -> String {
+    sha256_hex(&format!("{id}:{secret}"))
+}
+
+/// 设备所属租户（设备不存在时回落到 default）
+fn device_tenant(conn: &Connection, device_id: &str) -> String {
+    conn.query_row(
+        "SELECT tenant_id FROM devices WHERE id=?1",
+        rusqlite::params![device_id],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| DEFAULT_TENANT.to_string())
+}
+
+/// 设备是否属于该租户
+fn device_in_tenant(conn: &Connection, device_id: &str, tenant_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM devices WHERE id=?1 AND tenant_id=?2 LIMIT 1",
+        rusqlite::params![device_id, tenant_id],
+        |_| Ok::<_, rusqlite::Error>(true),
+    )
+    .unwrap_or(false)
+}
+
+/// JSON 深合并：对象逐键递归，其余类型整体覆盖
+fn merge_json(base: &mut serde_json::Value, overlay: &serde_json::Value) {
+    use serde_json::Value;
+    match (base, overlay) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(k) {
+                    Some(existing) => merge_json(existing, v),
+                    None => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o.clone(),
+    }
+}
+
+fn parse_policy_json(raw: &str) -> serde_json::Value {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(v) if v.is_object() => v,
+        _ => serde_json::json!({}),
+    }
+}
+
+/// 策略继承解析：租户默认 → 编队祖先链（root→leaf）逐层深合并。
+/// 设备未分配编队时只返回租户默认策略。
+fn resolve_policy(
+    conn: &Connection,
+    tenant_id: &str,
+    fleet_id: Option<i64>,
+) -> serde_json::Value {
+    let mut out = conn
+        .query_row(
+            "SELECT policy_json FROM tenants WHERE id=?1",
+            rusqlite::params![tenant_id],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|s| parse_policy_json(&s))
+        .unwrap_or_else(|_| serde_json::json!({}));
+
+    // 先收集祖先链（带环/深度保护），再自根向下合并
+    let mut chain: Vec<i64> = Vec::new();
+    let mut cur = fleet_id;
+    let mut depth = 0;
+    while let Some(id) = cur {
+        if depth >= 16 || chain.contains(&id) {
+            warn!("编队策略继承链过深或存在环，已截断 id={id}");
+            break;
+        }
+        chain.push(id);
+        depth += 1;
+        cur = conn
+            .query_row(
+                "SELECT parent_id FROM fleets WHERE id=?1 AND tenant_id=?2",
+                rusqlite::params![id, tenant_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten();
+    }
+    for id in chain.iter().rev() {
+        if let Ok(raw) = conn.query_row(
+            "SELECT policy_json FROM fleets WHERE id=?1 AND tenant_id=?2",
+            rusqlite::params![id, tenant_id],
+            |r| r.get::<_, String>(0),
+        ) {
+            merge_json(&mut out, &parse_policy_json(&raw));
+        }
+    }
+    out
+}
+
+/// 已落库的会话票据（明文不落库，只能由签发方持有）
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // 供 Phase 2 的 Connect 票据校验接入
+struct TicketRecord {
+    session_id: String,
+    tenant_id: String,
+    device_id: String,
+    subject: String,
+    expires_at: i64,
+    consumed_at: Option<i64>,
+}
+
+fn issue_session_ticket(
+    conn: &Connection,
+    session_id: &str,
+    tenant_id: &str,
+    device_id: &str,
+    subject: &str,
+    ttl_secs: i64,
+) -> rusqlite::Result<(String, i64)> {
+    let token = random_hex(32);
+    let hash = sha256_hex(&token);
+    let now = now_epoch() as i64;
+    let expires_at = now + ttl_secs.max(1);
+    conn.execute(
+        "INSERT INTO session_tickets(token_hash, session_id, tenant_id, device_id, subject,
+            created_at, expires_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        rusqlite::params![hash, session_id, tenant_id, device_id, subject, now, expires_at],
+    )?;
+    Ok((token, expires_at))
+}
+
+/// 只校验不消费：区分 not_found / consumed / expired
+#[allow(dead_code)] // 供 Phase 2 的 Connect 票据校验接入
+fn verify_session_ticket(conn: &Connection, token: &str) -> Result<TicketRecord, &'static str> {
+    let hash = sha256_hex(token);
+    let rec = conn
+        .query_row(
+            "SELECT session_id, tenant_id, device_id, subject, expires_at, consumed_at
+             FROM session_tickets WHERE token_hash=?1",
+            rusqlite::params![hash],
+            |r| {
+                Ok(TicketRecord {
+                    session_id: r.get(0)?,
+                    tenant_id: r.get(1)?,
+                    device_id: r.get(2)?,
+                    subject: r.get(3)?,
+                    expires_at: r.get(4)?,
+                    consumed_at: r.get(5)?,
+                })
+            },
+        )
+        .map_err(|_| "not_found")?;
+    if rec.consumed_at.is_some() {
+        return Err("consumed");
+    }
+    if rec.expires_at <= now_epoch() as i64 {
+        return Err("expired");
+    }
+    Ok(rec)
+}
+
+/// 一次性消费：票据必须绑定同一 tenant/session/subject，且未过期、未消费。
+/// 供后续 Connect 流程接入使用（Phase 1 不强制旧客户端走票据）。
+#[allow(dead_code)] // 供 Phase 2 的 Connect 票据校验接入
+fn consume_session_ticket(
+    conn: &Connection,
+    token: &str,
+    session_id: &str,
+    tenant_id: &str,
+    subject: &str,
+) -> Result<TicketRecord, &'static str> {
+    let rec = verify_session_ticket(conn, token)?;
+    if rec.session_id != session_id || rec.tenant_id != tenant_id || rec.subject != subject {
+        return Err("mismatched");
+    }
+    let now = now_epoch() as i64;
+    // 原子置位：并发下只有一次 UPDATE 能命中
+    let n = conn
+        .execute(
+            "UPDATE session_tickets SET consumed_at=?1
+             WHERE token_hash=?2 AND consumed_at IS NULL AND expires_at > ?1",
+            rusqlite::params![now, sha256_hex(token)],
+        )
+        .map_err(|_| "db_error")?;
+    if n == 0 {
+        return Err("expired");
+    }
+    Ok(rec)
 }
 
 /// 心跳：只更新内存中的待落库状态，由后台任务批量提交（见 `flush_presence`）。
@@ -659,6 +1117,19 @@ fn audit_gate_allow(state: &AppState, event: &str, actor: &str, peer: &str) -> b
 /// `connect_blocked` 属可被外部高频触发的拒绝事件，按 (event,actor,peer) 做 5s 节流，
 /// 避免「用无效 Sdp 刷审计表」的放大攻击。
 async fn audit(state: &AppState, event: &str, actor: &str, peer: &str, detail: &str) {
+    audit_in(state, None, event, actor, peer, detail).await;
+}
+
+/// 带租户的审计写入：HTTP 侧用 `Some(ctx.tenant_id)`；WS 侧传 `None`，
+/// 由 SQL 从 devices 表回填（找不到设备时落 default，保持历史行为）。
+async fn audit_in(
+    state: &AppState,
+    tenant: Option<&str>,
+    event: &str,
+    actor: &str,
+    peer: &str,
+    detail: &str,
+) {
     if matches!(event, "sdp_blocked" | "connect_blocked")
         && !audit_gate_allow(state, event, actor, peer)
     {
@@ -676,11 +1147,23 @@ async fn audit(state: &AppState, event: &str, actor: &str, peer: &str, detail: &
         peer.to_string(),
         detail.to_string(),
     );
+    let tenant = tenant.map(|t| t.to_string());
     let res = db_op(state, move |conn| {
-        conn.execute(
-            "INSERT INTO audit(ts, event, actor, peer, detail) VALUES(?1,?2,?3,?4,?5)",
-            rusqlite::params![ts, ev, ac, pe, de],
-        )
+        match tenant {
+            Some(t) => conn.execute(
+                "INSERT INTO audit(ts, event, actor, peer, detail, tenant_id)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                rusqlite::params![ts, ev, ac, pe, de, t],
+            ),
+            None => conn.execute(
+                "INSERT INTO audit(ts, event, actor, peer, detail, tenant_id)
+                 VALUES(?1,?2,?3,?4,?5,
+                    COALESCE((SELECT tenant_id FROM devices WHERE id=?3),
+                             (SELECT tenant_id FROM devices WHERE id=?4),
+                             ?6))",
+                rusqlite::params![ts, ev, ac, pe, de, DEFAULT_TENANT],
+            ),
+        }
     })
     .await;
     if let Err(e) = res {
@@ -776,15 +1259,16 @@ fn grant_active(conn: &Connection, controller: &str, controlled: &str, now: u64)
         .unwrap_or(false)
 }
 
-/// 获取当前生效的某设备的对端列表
-fn current_peers(conn: &Connection, id: &str, role: Role, now: u64) -> Vec<String> {
+/// 获取当前生效的某设备的对端列表（限定在租户内）
+fn current_peers(conn: &Connection, tenant_id: &str, id: &str, role: Role, now: u64) -> Vec<String> {
     let (self_col, peer_col) = match role {
         Role::Controller => ("controller_id", "controlled_id"),
         Role::Controlled => ("controlled_id", "controller_id"),
     };
     // 通配授权以 '*' 出现在结果里，调用方据 this 判定「任意主控端均可」
     let sql = format!(
-        "SELECT {peer_col} FROM grants WHERE {self_col}=?1 AND revoked=0 AND start_at<=?2 AND end_at>?2"
+        "SELECT {peer_col} FROM grants WHERE {self_col}=?1 AND tenant_id=?3
+         AND revoked=0 AND start_at<=?2 AND end_at>?2"
     );
     let mut stmt = match conn.prepare(&sql) {
         Ok(s) => s,
@@ -793,7 +1277,9 @@ fn current_peers(conn: &Connection, id: &str, role: Role, now: u64) -> Vec<Strin
             return Vec::new();
         }
     };
-    let rows = match stmt.query_map(rusqlite::params![id, now], |r| r.get::<_, String>(0)) {
+    let rows = match stmt.query_map(rusqlite::params![id, now, tenant_id], |r| {
+        r.get::<_, String>(0)
+    }) {
         Ok(r) => r,
         Err(e) => {
             error!("peers 查询失败: {e}");
@@ -1232,6 +1718,32 @@ async fn handle_incoming_msg(
                 let _ = tx_back.try_send(creds.clone());
                 push_msg(state, &slot, creds);
             }
+            // 会话登记：租户取自被控端设备，策略快照按「租户默认 → 编队链」解析。
+            // 仅记录，不改变旧客户端的建连语义。
+            let dev_c = target.clone();
+            let ctrl_c = from.clone();
+            let session_id = db_op(state, move |conn| {
+                let tenant = device_tenant(conn, &dev_c);
+                let fleet: Option<i64> = conn
+                    .query_row(
+                        "SELECT fleet_id FROM devices WHERE id=?1",
+                        rusqlite::params![&dev_c],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                let snapshot = resolve_policy(conn, &tenant, fleet).to_string();
+                let sid = format!("s{}", random_hex(12));
+                let _ = conn.execute(
+                    "INSERT INTO sessions(id, tenant_id, device_id, controller_id, kind, state,
+                        policy_snapshot, created_at)
+                     VALUES(?1,?2,?3,?4,'webrtc','active',?5,?6)",
+                    rusqlite::params![&sid, &tenant, &dev_c, &ctrl_c, snapshot, now as i64],
+                );
+                sid
+            })
+            .await;
+            audit(state, "session_open", &from, &target, &format!("session={session_id}")).await;
             audit(state, "connect", &from, &target, "incoming dispatched").await;
         }
 
@@ -1336,6 +1848,19 @@ async fn handle_incoming_msg(
                 return;
             }
             audit(state, "session_end", &me, &peer, &reason).await;
+            // 会话表同步收尾：任一端发出 SessionEnd 即结束该对设备的活跃会话
+            let (a2, b2) = (me.clone(), peer.clone());
+            db_op(state, move |conn| {
+                conn.execute(
+                    "UPDATE sessions SET state='ended', ended_at=?1
+                     WHERE state='active'
+                       AND ((device_id=?2 AND controller_id=?3)
+                         OR (device_id=?3 AND controller_id=?2))",
+                    rusqlite::params![now as i64, a2, b2],
+                )
+                .ok()
+            })
+            .await;
             if let Some(slot) = clients.read().get(&peer).cloned() {
                 push_msg(state, &slot, WsMsg::SessionEnd { peer: me, reason });
             }
@@ -1415,7 +1940,14 @@ fn compute_duration_secs(g: &GrantCreate) -> Result<i64, String> {
     }
 }
 
-async fn api_grants_create(State(state): State<AppState>, Json(g): Json<GrantCreate>) -> Response {
+async fn api_grants_create(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(g): Json<GrantCreate>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:write") {
+        return r;
+    }
     if let Err(e) = validate_device_id(&g.controller_id, "主控端 ID") {
         return bad(e);
     }
@@ -1439,22 +1971,24 @@ async fn api_grants_create(State(state): State<AppState>, Json(g): Json<GrantCre
         None => return bad("授权结束时间溢出"),
     };
     let (cid, tid, note) = (g.controller_id.clone(), g.controlled_id.clone(), g.note.clone());
+    let tenant = auth.tenant_id.clone();
     // 被控端设备 ID 必须在库中存在（防止给不存在的设备开授权）
     let created: std::result::Result<i64, String> = db_op(&state, move |conn| {
         let exists: bool = conn
             .query_row(
-                "SELECT 1 FROM devices WHERE id=?1 AND role='controlled' LIMIT 1",
-                rusqlite::params![&tid],
+                "SELECT 1 FROM devices
+                 WHERE id=?1 AND role='controlled' AND tenant_id=?2 LIMIT 1",
+                rusqlite::params![&tid, &tenant],
                 |_| Ok::<_, rusqlite::Error>(true),
             )
             .unwrap_or(false);
         if !exists {
-            return Err(format!("被控端 {tid} 不存在于设备列表"));
+            return Err(format!("被控端 {tid} 不存在于当前租户的设备列表"));
         }
         conn.execute(
-            "INSERT INTO grants(controller_id, controlled_id, start_at, end_at, note, created_at)
-             VALUES(?1,?2,?3,?4,?5,?6)",
-            rusqlite::params![&cid, &tid, start, end, &note, now],
+            "INSERT INTO grants(controller_id, controlled_id, start_at, end_at, note, created_at, tenant_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            rusqlite::params![&cid, &tid, start, end, &note, now, &tenant],
         )
         .map(|_| conn.last_insert_rowid())
         .map_err(|e| e.to_string())
@@ -1464,8 +1998,9 @@ async fn api_grants_create(State(state): State<AppState>, Json(g): Json<GrantCre
         Ok(id) => id,
         Err(e) => return bad(e),
     };
-    audit(
+    audit_in(
         &state,
+        Some(&auth.tenant_id),
         "grant_create",
         &g.controller_id,
         &g.controlled_id,
@@ -1483,23 +2018,39 @@ async fn api_grants_create(State(state): State<AppState>, Json(g): Json<GrantCre
     }))
 }
 
-async fn api_grants_revoke(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+async fn api_grants_revoke(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:write") {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
     // 查出 controller/controlled 以便主动驱逐
     let pair: Option<(String, String)> = db_op(&state, move |conn| {
         let _ = conn.execute(
-            "UPDATE grants SET revoked=1 WHERE id=?",
-            rusqlite::params![id],
+            "UPDATE grants SET revoked=1 WHERE id=?1 AND tenant_id=?2",
+            rusqlite::params![id, &tenant],
         );
         conn.query_row(
-            "SELECT controller_id, controlled_id FROM grants WHERE id=?1",
-            rusqlite::params![id],
+            "SELECT controller_id, controlled_id FROM grants WHERE id=?1 AND tenant_id=?2",
+            rusqlite::params![id, &tenant],
             |r| Ok::<_, rusqlite::Error>((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .ok()
     })
     .await;
     if let Some((cid, tid)) = &pair {
-        audit(&state, "grant_revoke", cid, tid, &format!("grant #{id}")).await;
+        audit_in(
+            &state,
+            Some(&auth.tenant_id),
+            "grant_revoke",
+            cid,
+            tid,
+            &format!("grant #{id}"),
+        )
+        .await;
         let clients = state.clients.read();
         if let Some(s) = clients.get(cid) {
             push_msg(
@@ -1531,14 +2082,23 @@ struct PolicyQuery {
     role: String,
 }
 
-async fn api_policy(State(state): State<AppState>, Query(q): Query<PolicyQuery>) -> Response {
+async fn api_policy(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(q): Query<PolicyQuery>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:read") {
+        return r;
+    }
     let role = match Role::from_str_lossy(&q.role) {
         Some(r) => r,
         None => return (StatusCode::BAD_REQUEST, "bad role").into_response(),
     };
     let now = now_epoch();
     let dev = q.device.clone();
-    let peers = db_op(&state, move |conn| current_peers(conn, &dev, role, now)).await;
+    let tenant = auth.tenant_id.clone();
+    let peers =
+        db_op(&state, move |conn| current_peers(conn, &tenant, &dev, role, now)).await;
     ok_json(serde_json::json!({
         "ok": true,
         "data": {
@@ -1570,7 +2130,13 @@ async fn health(State(state): State<AppState>) -> Response {
 }
 
 /// 运行状态与计数器（管理端鉴权）：把「信令延迟/丢弃/审计失败」变成可观测指标
-async fn api_status(State(state): State<AppState>) -> Response {
+async fn api_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
     let db_ok = db_op(&state, |conn| {
         conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).is_ok()
     })
@@ -1593,6 +2159,8 @@ async fn api_status(State(state): State<AppState>) -> Response {
             "pending_presence_writes": state.rt.presence.lock().dirty.len(),
             "active_connections": state.rt.active_conns.load(Ordering::Relaxed),
             "max_clients": state.rt.limits.max_clients,
+            // 当前调用方的鉴权上下文（租户 / 角色 / scopes / 凭据类型）
+            "auth": auth.to_json(),
             "counters": {
                 "ws_accepted": n(&c.ws_accepted),
                 "ws_rejected": n(&c.ws_rejected),
@@ -1884,18 +2452,52 @@ async fn ai_audit_ingest(
 }
 
 // ---------- 设备列表（含在线状态） ----------
-async fn api_devices(State(state): State<AppState>) -> Response {
-    let mut rows: Vec<serde_json::Value> = db_op(&state, |conn| {
-        let Ok(mut stmt) = conn.prepare(
+/// 分页参数：两者都不传时保持旧响应形状（`{"ok":true,"data":[...]}`）
+#[derive(Debug, Deserialize)]
+struct DeviceQuery {
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+/// 分页默认值与上限（管理端一次最多取 500 台，避免大租户拖垮单次响应）
+const DEFAULT_PAGE_LIMIT: u32 = 100;
+const MAX_PAGE_LIMIT: u32 = 500;
+
+async fn api_devices(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(q): Query<DeviceQuery>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:read") {
+        return r;
+    }
+    let paged = q.limit.is_some() || q.offset.is_some();
+    let limit = q.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT) as i64;
+    let offset = q.offset.unwrap_or(0) as i64;
+    let tenant = auth.tenant_id.clone();
+    let (mut rows, total): (Vec<serde_json::Value>, i64) = db_op(&state, move |conn| {
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM devices WHERE tenant_id=?1",
+                rusqlite::params![&tenant],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        // 无参数时用旧 SQL（不分页），保持旧客户端拿全量的行为
+        let sql = if paged {
             "SELECT id, role, COALESCE(pubkey,''), COALESCE(hostname,''), created_at, last_seen,
                     COALESCE(model,''), COALESCE(os,''), COALESCE(cpu,''),
                     COALESCE(memory_mb,0), COALESCE(storage_gb,0), COALESCE(ip,''),
-                    COALESCE(region,''), COALESCE(busy,0)
-             FROM devices ORDER BY last_seen DESC",
-        ) else {
-            return Vec::new();
+                    COALESCE(region,''), COALESCE(busy,0), fleet_id, tenant_id
+             FROM devices WHERE tenant_id=?1 ORDER BY last_seen DESC LIMIT ?2 OFFSET ?3"
+        } else {
+            "SELECT id, role, COALESCE(pubkey,''), COALESCE(hostname,''), created_at, last_seen,
+                    COALESCE(model,''), COALESCE(os,''), COALESCE(cpu,''),
+                    COALESCE(memory_mb,0), COALESCE(storage_gb,0), COALESCE(ip,''),
+                    COALESCE(region,''), COALESCE(busy,0), fleet_id, tenant_id
+             FROM devices WHERE tenant_id=?1 ORDER BY last_seen DESC"
         };
-        let Ok(rows) = stmt.query_map([], |r| {
+        let map_row = |r: &rusqlite::Row<'_>| {
             Ok(serde_json::json!({
                 "id": r.get::<_, String>(0)?,
                 "role": r.get::<_, String>(1)?,
@@ -1911,11 +2513,25 @@ async fn api_devices(State(state): State<AppState>) -> Response {
                 "ip": r.get::<_, String>(11)?,
                 "region": r.get::<_, String>(12)?,
                 "busy": r.get::<_, i64>(13)? != 0,
+                "fleet_id": r.get::<_, Option<i64>>(14)?,
+                "tenant_id": r.get::<_, String>(15)?,
             }))
-        }) else {
-            return Vec::new();
         };
-        rows.filter_map(|r| r.ok()).collect()
+        let collected: Vec<serde_json::Value> = match conn.prepare(sql) {
+            Ok(mut stmt) => {
+                let rows = if paged {
+                    stmt.query_map(rusqlite::params![&tenant, limit, offset], map_row)
+                } else {
+                    stmt.query_map(rusqlite::params![&tenant], map_row)
+                };
+                match rows {
+                    Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+                    Err(_) => Vec::new(),
+                }
+            }
+            Err(_) => Vec::new(),
+        };
+        (collected, total)
     })
     .await;
     // 在线状态与 busy 以内存为准（busy/last_seen 是批量落库的，可能比内存滞后几秒）
@@ -1935,7 +2551,17 @@ async fn api_devices(State(state): State<AppState>) -> Response {
             }
         }
     }
-    ok_json(serde_json::json!({"ok": true, "data": rows}))
+    if paged {
+        ok_json(serde_json::json!({
+            "ok": true,
+            "data": rows,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }))
+    } else {
+        ok_json(serde_json::json!({"ok": true, "data": rows}))
+    }
 }
 
 
@@ -1952,11 +2578,21 @@ const EMERGENCY_ACTIONS: &[&str] = &["restart", "shutdown", "unlock", "reload", 
 
 async fn api_devices_emergency(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(req): Json<EmergencyReq>,
 ) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:write") {
+        return r;
+    }
     if validate_device_id(&id, "被控端 ID").is_err() {
         return bad("无效的被控端设备 ID");
+    }
+    // 跨租户不可见：设备必须属于当前租户
+    let (tenant, dev) = (auth.tenant_id.clone(), id.clone());
+    let owned = db_op(&state, move |conn| device_in_tenant(conn, &dev, &tenant)).await;
+    if !owned {
+        return (StatusCode::NOT_FOUND, "被控端不存在").into_response();
     }
     if !EMERGENCY_ACTIONS.contains(&req.action.as_str()) {
         return bad(format!(
@@ -1987,10 +2623,11 @@ async fn api_devices_emergency(
     if !sent {
         return bad("下发失败：被控端信令通道写入失败");
     }
-    audit(
+    audit_in(
         &state,
+        Some(&auth.tenant_id),
         "emergency",
-        "admin",
+        &auth.subject,
         &id,
         &format!("action={} delay={delay}", req.action),
     )
@@ -2004,17 +2641,24 @@ async fn api_devices_emergency(
 }
 
 // ---------- 授权列表 ----------
-async fn api_grants_list(State(state): State<AppState>) -> Response {
+async fn api_grants_list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:read") {
+        return r;
+    }
     let now = now_epoch() as i64;
+    let tenant = auth.tenant_id.clone();
     let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, controller_id, controlled_id, start_at, end_at, revoked,
                     COALESCE(note,''), created_at
-             FROM grants ORDER BY id DESC LIMIT 500",
+             FROM grants WHERE tenant_id=?1 ORDER BY id DESC LIMIT 500",
         ) else {
             return Vec::new();
         };
-        let Ok(rows) = stmt.query_map([], |r| {
+        let Ok(rows) = stmt.query_map(rusqlite::params![&tenant], |r| {
             let start: i64 = r.get(3)?;
             let end: i64 = r.get(4)?;
             let revoked: i64 = r.get(5)?;
@@ -2053,16 +2697,24 @@ struct AuditQuery {
     limit: Option<u32>,
 }
 
-async fn api_audit(State(state): State<AppState>, Query(q): Query<AuditQuery>) -> Response {
+async fn api_audit(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(q): Query<AuditQuery>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "audit:read") {
+        return r;
+    }
     let limit = q.limit.unwrap_or(200).min(1000);
+    let tenant = auth.tenant_id.clone();
     let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, ts, event, COALESCE(actor,''), COALESCE(peer,''), COALESCE(detail,'')
-             FROM audit ORDER BY id DESC LIMIT ?1",
+             FROM audit WHERE tenant_id=?2 ORDER BY id DESC LIMIT ?1",
         ) else {
             return Vec::new();
         };
-        let Ok(rows) = stmt.query_map(rusqlite::params![limit], |r| {
+        let Ok(rows) = stmt.query_map(rusqlite::params![limit, &tenant], |r| {
             Ok(serde_json::json!({
                 "id": r.get::<_, i64>(0)?,
                 "ts": r.get::<_, i64>(1)?,
@@ -2081,7 +2733,13 @@ async fn api_audit(State(state): State<AppState>, Query(q): Query<AuditQuery>) -
 }
 
 // ---------- 出包中心 ----------
-async fn api_packages_list(State(state): State<AppState>) -> Response {
+async fn api_packages_list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
     let mut items = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(state.packages_dir.as_str()).await {
         while let Ok(Some(e)) = rd.next_entry().await {
@@ -2266,6 +2924,16 @@ async fn bootstrap_claim(
                 Ok(()) => Err((StatusCode::GONE, "安装令牌已用完".to_string())),
             };
         }
+        // 令牌消费 + 分配 ID + 创建设备必须在同一事务里：旧实现是三条独立语句，
+        // ID 分配或插入失败时令牌已经被烧掉，用户只能重新申请。
+        // 设备归属令牌所在租户（旧令牌 tenant_id 默认 default，行为不变）。
+        let tenant: String = tx
+            .query_row(
+                "SELECT tenant_id FROM enroll_tokens WHERE token=?1",
+                rusqlite::params![&token],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| DEFAULT_TENANT.to_string());
         let Some(id) = alloc_device_id(&tx) else {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2273,9 +2941,9 @@ async fn bootstrap_claim(
             ));
         };
         tx.execute(
-            "INSERT INTO devices(id, role, hostname, busy, created_at, last_seen)
-             VALUES(?1,'controlled',?2,0,?3,0)",
-            rusqlite::params![&id, &hostname, now],
+            "INSERT INTO devices(id, role, hostname, busy, created_at, last_seen, tenant_id)
+             VALUES(?1,'controlled',?2,0,?3,0,?4)",
+            rusqlite::params![&id, &hostname, now, &tenant],
         )
         .map_err(err)?;
         tx.commit().map_err(err)?;
@@ -2433,29 +3101,35 @@ struct EnrollTokenCreate {
 
 async fn api_enroll_tokens_create(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<EnrollTokenCreate>,
 ) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
     let ttl = req.ttl_secs.unwrap_or(900).clamp(60, 86_400) as i64;
     let now = now_epoch() as i64;
     let expires = now + ttl;
     let token = random_hex(32);
     let note = req.note.unwrap_or_default();
     let (tok_c, note_c) = (token.clone(), note.clone());
+    let tenant = auth.tenant_id.clone();
     let ins = db_op(&state, move |conn| {
         conn.execute(
-            "INSERT INTO enroll_tokens(token, note, created_at, expires_at, max_uses, used_count)
-             VALUES(?1,?2,?3,?4,1,0)",
-            rusqlite::params![&tok_c, &note_c, now, expires],
+            "INSERT INTO enroll_tokens(token, note, created_at, expires_at, max_uses, used_count, tenant_id)
+             VALUES(?1,?2,?3,?4,1,0,?5)",
+            rusqlite::params![&tok_c, &note_c, now, expires, &tenant],
         )
     })
     .await;
     if let Err(e) = ins {
         return bad(e.to_string());
     }
-    audit(
+    audit_in(
         &state,
+        Some(&auth.tenant_id),
         "enroll_token_create",
-        "admin",
+        &auth.subject,
         "",
         &format!("ttl={ttl}s note={note}"),
     )
@@ -2468,16 +3142,23 @@ async fn api_enroll_tokens_create(
     }))
 }
 
-async fn api_enroll_tokens_list(State(state): State<AppState>) -> Response {
+async fn api_enroll_tokens_list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
     let now = now_epoch() as i64;
+    let tenant = auth.tenant_id.clone();
     let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
         let Ok(mut stmt) = conn.prepare(
             "SELECT token, note, created_at, expires_at, max_uses, used_count, used_at, used_ip
-             FROM enroll_tokens ORDER BY created_at DESC LIMIT 200",
+             FROM enroll_tokens WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 200",
         ) else {
             return Vec::new();
         };
-        let Ok(rows) = stmt.query_map([], |r| {
+        let Ok(rows) = stmt.query_map(rusqlite::params![&tenant], |r| {
             let expires: i64 = r.get(3)?;
             let used: i64 = r.get(5)?;
             let max: i64 = r.get(4)?;
@@ -2511,14 +3192,19 @@ async fn api_enroll_tokens_list(State(state): State<AppState>) -> Response {
 /// DELETE /api/v1/enroll-tokens/{token}：作废未使用的安装令牌
 async fn api_enroll_tokens_revoke(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(token): Path<String>,
 ) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
     let token = token.clone();
     let token_c = token.clone();
+    let tenant = auth.tenant_id.clone();
     let deleted = db_op(&state, move |conn| {
         conn.execute(
-            "DELETE FROM enroll_tokens WHERE token=?1 AND used_count=0",
-            rusqlite::params![&token_c],
+            "DELETE FROM enroll_tokens WHERE token=?1 AND used_count=0 AND tenant_id=?2",
+            rusqlite::params![&token_c, &tenant],
         )
         .unwrap_or(0)
     })
@@ -2527,10 +3213,11 @@ async fn api_enroll_tokens_revoke(
         return (StatusCode::NOT_FOUND, "令牌不存在或已被使用").into_response();
     }
     let short: String = token.chars().take(10).collect();
-    audit(
+    audit_in(
         &state,
+        Some(&auth.tenant_id),
         "enroll_token_revoke",
-        "admin",
+        &auth.subject,
         "",
         &format!("token={short}…"),
     )
@@ -2549,8 +3236,12 @@ struct SshKeyCreate {
 
 async fn api_ssh_keys_create(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(req): Json<SshKeyCreate>,
 ) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
     if let Err(e) = validate_device_id(&req.controller_id, "主控端 ID") {
         return bad(e);
     }
@@ -2568,12 +3259,14 @@ async fn api_ssh_keys_create(
             .to_string()
     });
     let (cid, pk, cm) = (req.controller_id.clone(), pubkey.clone(), comment.clone());
+    let tenant = auth.tenant_id.clone();
     let ins: std::result::Result<(i64, bool), String> = db_op(&state, move |conn| {
         // 幂等：同一主控端重复登记同一把公钥时直接返回既有记录
         let existing: Option<i64> = conn
             .query_row(
-                "SELECT id FROM ssh_keys WHERE controller_id=?1 AND pubkey=?2 AND revoked=0 LIMIT 1",
-                rusqlite::params![&cid, &pk],
+                "SELECT id FROM ssh_keys
+                 WHERE controller_id=?1 AND pubkey=?2 AND revoked=0 AND tenant_id=?3 LIMIT 1",
+                rusqlite::params![&cid, &pk, &tenant],
                 |r| r.get(0),
             )
             .ok();
@@ -2581,9 +3274,9 @@ async fn api_ssh_keys_create(
             return Ok((id, true));
         }
         conn.execute(
-            "INSERT INTO ssh_keys(controller_id, pubkey, comment, created_at, revoked)
-             VALUES(?1,?2,?3,?4,0)",
-            rusqlite::params![&cid, &pk, &cm, now],
+            "INSERT INTO ssh_keys(controller_id, pubkey, comment, created_at, revoked, tenant_id)
+             VALUES(?1,?2,?3,?4,0,?5)",
+            rusqlite::params![&cid, &pk, &cm, now, &tenant],
         )
         .map(|_| (conn.last_insert_rowid(), false))
         .map_err(|e| e.to_string())
@@ -2596,8 +3289,9 @@ async fn api_ssh_keys_create(
         Ok((id, false)) => id,
         Err(e) => return bad(e),
     };
-    audit(
+    audit_in(
         &state,
+        Some(&auth.tenant_id),
         "ssh_key_register",
         &req.controller_id,
         "",
@@ -2615,8 +3309,14 @@ struct SshKeyQuery {
 
 async fn api_ssh_keys_list(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(q): Query<SshKeyQuery>,
 ) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let ctrl = q.controller_id.clone();
     let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
         fn row_to_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
             Ok(serde_json::json!({
@@ -2628,23 +3328,23 @@ async fn api_ssh_keys_list(
                 "revoked": r.get::<_, i64>(5)? != 0,
             }))
         }
-        let sql = if q.controller_id.is_some() {
+        let sql = if ctrl.is_some() {
             "SELECT id, controller_id, pubkey, comment, created_at, revoked FROM ssh_keys
-             WHERE controller_id=?1 ORDER BY id DESC LIMIT 500"
+             WHERE tenant_id=?1 AND controller_id=?2 ORDER BY id DESC LIMIT 500"
         } else {
             "SELECT id, controller_id, pubkey, comment, created_at, revoked FROM ssh_keys
-             ORDER BY id DESC LIMIT 500"
+             WHERE tenant_id=?1 ORDER BY id DESC LIMIT 500"
         };
         let Ok(mut stmt) = conn.prepare(sql) else {
             return Vec::new();
         };
-        match q.controller_id {
+        match ctrl {
             Some(cid) => stmt
-                .query_map(rusqlite::params![cid], row_to_json)
+                .query_map(rusqlite::params![&tenant, cid], row_to_json)
                 .map(|rows| rows.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default(),
             None => stmt
-                .query_map([], row_to_json)
+                .query_map(rusqlite::params![&tenant], row_to_json)
                 .map(|rows| rows.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default(),
         }
@@ -2655,15 +3355,1217 @@ async fn api_ssh_keys_list(
 
 async fn api_ssh_keys_revoke(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<i64>,
 ) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
     db_op(&state, move |conn| {
-        conn.execute("UPDATE ssh_keys SET revoked=1 WHERE id=?1", [id])
+        conn.execute(
+            "UPDATE ssh_keys SET revoked=1 WHERE id=?1 AND tenant_id=?2",
+            rusqlite::params![id, &tenant],
+        )
     })
     .await
     .ok();
-    audit(&state, "ssh_key_revoke", "admin", "", &format!("key #{id}")).await;
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "ssh_key_revoke",
+        &auth.subject,
+        "",
+        &format!("key #{id}"),
+    )
+    .await;
     ok_json(serde_json::json!({"ok": true}))
+}
+
+// ============================================================
+// 多租户（tenants）
+// ============================================================
+fn validate_tenant_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 64 {
+        return Err("租户 ID 长度必须 1..=64".into());
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("租户 ID 只允许字母数字 / - / _".into());
+    }
+    Ok(())
+}
+
+fn tenant_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
+    let policy: String = r.get(3)?;
+    Ok(serde_json::json!({
+        "id": r.get::<_, String>(0)?,
+        "name": r.get::<_, String>(1)?,
+        "status": r.get::<_, String>(2)?,
+        "policy": parse_policy_json(&policy),
+        "created_at": r.get::<_, i64>(4)?,
+    }))
+}
+
+#[derive(Deserialize)]
+struct TenantCreate {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    policy: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct TenantPatch {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    policy: Option<serde_json::Value>,
+}
+
+async fn api_tenants_list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    let tenant = auth.tenant_id.clone();
+    let all = auth.is_admin();
+    let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
+        let (sql, rows) = if all {
+            (
+                "SELECT id, name, status, policy_json, created_at FROM tenants ORDER BY id",
+                Vec::new(),
+            )
+        } else {
+            (
+                "SELECT id, name, status, policy_json, created_at FROM tenants WHERE id=?1",
+                vec![tenant],
+            )
+        };
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return Vec::new();
+        };
+        match stmt.query_map(rusqlite::params_from_iter(rows.iter()), tenant_json) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    })
+    .await;
+    ok_json(serde_json::json!({"ok": true, "data": rows}))
+}
+
+async fn api_tenants_create(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<TenantCreate>,
+) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.len() > 128 {
+        return bad("租户名称长度必须 1..=128");
+    }
+    let id = req
+        .id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("t{}", random_hex(6)));
+    if let Err(e) = validate_tenant_id(&id) {
+        return bad(e);
+    }
+    let policy = req.policy.unwrap_or_else(|| serde_json::json!({}));
+    if !policy.is_object() {
+        return bad("policy 必须是 JSON 对象");
+    }
+    let created_at = now_epoch() as i64;
+    let (id_c, name_c, pol) = (id.clone(), name.clone(), policy.to_string());
+    let ins = db_op(&state, move |conn| {
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM tenants WHERE id=?1",
+                rusqlite::params![&id_c],
+                |_| Ok::<_, rusqlite::Error>(true),
+            )
+            .unwrap_or(false);
+        if exists {
+            return Err("租户已存在".to_string());
+        }
+        conn.execute(
+            "INSERT INTO tenants(id, name, status, policy_json, created_at)
+             VALUES(?1,?2,'active',?3,?4)",
+            rusqlite::params![&id_c, &name_c, pol, created_at],
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    })
+    .await;
+    if let Err(e) = ins {
+        return if e.contains("已存在") {
+            (StatusCode::CONFLICT, e).into_response()
+        } else {
+            bad(e)
+        };
+    }
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "tenant_create",
+        &auth.subject,
+        "",
+        &format!("tenant={id}"),
+    )
+    .await;
+    ok_json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "name": name,
+        "status": "active",
+        "policy": policy,
+        "created_at": created_at,
+    }))
+}
+
+async fn api_tenant_get(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    if !auth.is_admin() && auth.tenant_id != id {
+        return forbidden("无权访问该租户");
+    }
+    let id_c = id.clone();
+    let row: Option<serde_json::Value> = db_op(&state, move |conn| {
+        conn.query_row(
+            "SELECT id, name, status, policy_json, created_at FROM tenants WHERE id=?1",
+            rusqlite::params![&id_c],
+            tenant_json,
+        )
+        .ok()
+    })
+    .await;
+    match row {
+        Some(v) => ok_json(serde_json::json!({"ok": true, "data": v})),
+        None => (StatusCode::NOT_FOUND, "租户不存在").into_response(),
+    }
+}
+
+async fn api_tenant_patch(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    Json(req): Json<TenantPatch>,
+) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
+    let name = req
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if name.as_ref().map(|n| n.len() > 128).unwrap_or(false) {
+        return bad("租户名称过长");
+    }
+    let status = req.status.map(|s| s.trim().to_ascii_lowercase());
+    if let Some(s) = &status
+        && s != "active"
+        && s != "suspended"
+    {
+        return bad("status 只支持 active / suspended");
+    }
+    let policy = req.policy.map(|p| p.to_string());
+    if let Some(p) = &policy
+        && !p.starts_with('{')
+    {
+        return bad("policy 必须是 JSON 对象");
+    }
+    let id_c = id.clone();
+    let changed = db_op(&state, move |conn| {
+        let mut sets: Vec<String> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(n) = name {
+            sets.push(format!("name=?{}", args.len() + 1));
+            args.push(n.into());
+        }
+        if let Some(s) = status {
+            sets.push(format!("status=?{}", args.len() + 1));
+            args.push(s.into());
+        }
+        if let Some(p) = policy {
+            sets.push(format!("policy_json=?{}", args.len() + 1));
+            args.push(p.into());
+        }
+        if sets.is_empty() {
+            // 空 PATCH：只做存在性检查
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM tenants WHERE id=?1",
+                    rusqlite::params![id_c],
+                    |_| Ok::<_, rusqlite::Error>(true),
+                )
+                .unwrap_or(false);
+            return if exists { 1 } else { 0 };
+        }
+        let sql = format!(
+            "UPDATE tenants SET {} WHERE id=?{}",
+            sets.join(", "),
+            args.len() + 1
+        );
+        args.push(id_c.into());
+        conn.execute(&sql, rusqlite::params_from_iter(args.iter()))
+            .unwrap_or(0)
+    })
+    .await;
+    if changed == 0 {
+        return (StatusCode::NOT_FOUND, "租户不存在或无变更").into_response();
+    }
+    api_tenant_get(State(state), Extension(auth), Path(id)).await
+}
+
+async fn api_tenant_delete(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
+    if id == DEFAULT_TENANT {
+        return bad("default 租户不可删除");
+    }
+    let id_c = id.clone();
+    let res: std::result::Result<(), (StatusCode, &'static str)> = db_op(&state, move |conn| {
+        let devices: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM devices WHERE tenant_id=?1",
+                rusqlite::params![&id_c],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let fleets: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM fleets WHERE tenant_id=?1",
+                rusqlite::params![&id_c],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if devices > 0 || fleets > 0 {
+            return Err((StatusCode::CONFLICT, "租户下仍有设备或编队，无法删除"));
+        }
+        let n = conn
+            .execute("DELETE FROM tenants WHERE id=?1", rusqlite::params![&id_c])
+            .unwrap_or(0);
+        if n == 0 {
+            return Err((StatusCode::NOT_FOUND, "租户不存在"));
+        }
+        Ok(())
+    })
+    .await;
+    if let Err((code, msg)) = res {
+        return (code, msg).into_response();
+    }
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "tenant_delete",
+        &auth.subject,
+        "",
+        &format!("tenant={id}"),
+    )
+    .await;
+    ok_json(serde_json::json!({"ok": true}))
+}
+
+// ============================================================
+// 设备编队（fleets）与策略继承
+// ============================================================
+#[derive(Deserialize)]
+struct FleetCreate {
+    name: String,
+    #[serde(default)]
+    parent_id: Option<i64>,
+    #[serde(default)]
+    policy: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct FleetPatch {
+    #[serde(default)]
+    name: Option<String>,
+    /// 0 表示提升为根编队
+    #[serde(default)]
+    parent_id: Option<i64>,
+    #[serde(default)]
+    policy: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct FleetAssign {
+    device_ids: Vec<String>,
+}
+
+fn fleet_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
+    let policy: String = r.get(3)?;
+    Ok(serde_json::json!({
+        "id": r.get::<_, i64>(0)?,
+        "name": r.get::<_, String>(1)?,
+        "parent_id": r.get::<_, Option<i64>>(2)?,
+        "policy": parse_policy_json(&policy),
+        "created_at": r.get::<_, i64>(4)?,
+        "device_count": r.get::<_, i64>(5)?,
+    }))
+}
+
+/// 编队必须存在于当前租户
+fn fleet_exists(conn: &Connection, id: i64, tenant_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM fleets WHERE id=?1 AND tenant_id=?2",
+        rusqlite::params![id, tenant_id],
+        |_| Ok::<_, rusqlite::Error>(true),
+    )
+    .unwrap_or(false)
+}
+
+/// 把 parent 挂到 self 下是否会成环（self 是待移动的编队）
+fn fleet_would_cycle(conn: &Connection, tenant_id: &str, self_id: i64, mut parent: i64) -> bool {
+    let mut depth = 0;
+    loop {
+        if parent == self_id {
+            return true;
+        }
+        if depth >= 16 {
+            return true;
+        }
+        depth += 1;
+        match conn
+            .query_row(
+                "SELECT parent_id FROM fleets WHERE id=?1 AND tenant_id=?2",
+                rusqlite::params![parent, tenant_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+        {
+            Some(p) => parent = p,
+            None => return false,
+        }
+    }
+}
+
+async fn api_fleets_list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:read") {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT f.id, f.name, f.parent_id, f.policy_json, f.created_at,
+                    (SELECT COUNT(*) FROM devices d WHERE d.fleet_id=f.id)
+             FROM fleets f WHERE f.tenant_id=?1 ORDER BY f.id",
+        ) else {
+            return Vec::new();
+        };
+        match stmt.query_map(rusqlite::params![&tenant], fleet_json) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    })
+    .await;
+    ok_json(serde_json::json!({"ok": true, "data": rows}))
+}
+
+async fn api_fleets_create(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<FleetCreate>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:write") {
+        return r;
+    }
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.len() > 128 {
+        return bad("编队名称长度必须 1..=128");
+    }
+    let policy = req.policy.unwrap_or_else(|| serde_json::json!({}));
+    if !policy.is_object() {
+        return bad("policy 必须是 JSON 对象");
+    }
+    let tenant = auth.tenant_id.clone();
+    let created_at = now_epoch() as i64;
+    let (name_c, pol) = (name.clone(), policy.to_string());
+    let created: std::result::Result<i64, String> = db_op(&state, move |conn| {
+        if let Some(p) = req.parent_id
+            && !fleet_exists(conn, p, &tenant)
+        {
+            return Err("父编队不存在".into());
+        }
+        conn.execute(
+            "INSERT INTO fleets(tenant_id, name, parent_id, policy_json, created_at)
+             VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![&tenant, &name_c, req.parent_id, pol, created_at],
+        )
+        .map(|_| conn.last_insert_rowid())
+        .map_err(|e| e.to_string())
+    })
+    .await;
+    let id = match created {
+        Ok(id) => id,
+        Err(e) => return bad(e),
+    };
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "fleet_create",
+        &auth.subject,
+        "",
+        &format!("fleet #{id} name={name}"),
+    )
+    .await;
+    ok_json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "name": name,
+        "parent_id": req.parent_id,
+        "policy": policy,
+    }))
+}
+
+async fn api_fleet_get(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:read") {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let row: Option<serde_json::Value> = db_op(&state, move |conn| {
+        conn.query_row(
+            "SELECT f.id, f.name, f.parent_id, f.policy_json, f.created_at,
+                    (SELECT COUNT(*) FROM devices d WHERE d.fleet_id=f.id)
+             FROM fleets f WHERE f.id=?1 AND f.tenant_id=?2",
+            rusqlite::params![id, &tenant],
+            fleet_json,
+        )
+        .ok()
+    })
+    .await;
+    match row {
+        Some(v) => ok_json(serde_json::json!({"ok": true, "data": v})),
+        None => (StatusCode::NOT_FOUND, "编队不存在").into_response(),
+    }
+}
+
+async fn api_fleet_patch(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<i64>,
+    Json(req): Json<FleetPatch>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:write") {
+        return r;
+    }
+    let name = req
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if name.as_ref().map(|n| n.len() > 128).unwrap_or(false) {
+        return bad("编队名称过长");
+    }
+    let policy = match req.policy {
+        Some(p) if !p.is_object() => return bad("policy 必须是 JSON 对象"),
+        Some(p) => Some(p.to_string()),
+        None => None,
+    };
+    let tenant = auth.tenant_id.clone();
+    let res: std::result::Result<(), (StatusCode, String)> = db_op(&state, move |conn| {
+        if !fleet_exists(conn, id, &tenant) {
+            return Err((StatusCode::NOT_FOUND, "编队不存在".into()));
+        }
+        let new_parent = match req.parent_id {
+            Some(0) => Some(None),
+            Some(p) => {
+                if !fleet_exists(conn, p, &tenant) {
+                    return Err((StatusCode::BAD_REQUEST, "父编队不存在".into()));
+                }
+                if fleet_would_cycle(conn, &tenant, id, p) {
+                    return Err((StatusCode::BAD_REQUEST, "编队层级不能成环".into()));
+                }
+                Some(Some(p))
+            }
+            None => None,
+        };
+        let mut sets: Vec<String> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(n) = name {
+            sets.push(format!("name=?{}", args.len() + 1));
+            args.push(n.into());
+        }
+        if let Some(p) = policy {
+            sets.push(format!("policy_json=?{}", args.len() + 1));
+            args.push(p.into());
+        }
+        if let Some(p) = new_parent {
+            sets.push(format!("parent_id=?{}", args.len() + 1));
+            args.push(p.into());
+        }
+        if sets.is_empty() {
+            return Ok(());
+        }
+        let sql = format!(
+            "UPDATE fleets SET {} WHERE id=?{} AND tenant_id=?{}",
+            sets.join(", "),
+            args.len() + 1,
+            args.len() + 2
+        );
+        args.push(id.into());
+        args.push(tenant.clone().into());
+        conn.execute(&sql, rusqlite::params_from_iter(args.iter()))
+            .map(|_| ())
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    })
+    .await;
+    if let Err((code, msg)) = res {
+        return (code, msg).into_response();
+    }
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "fleet_update",
+        &auth.subject,
+        "",
+        &format!("fleet #{id}"),
+    )
+    .await;
+    api_fleet_get(State(state), Extension(auth), Path(id)).await
+}
+
+async fn api_fleet_delete(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:write") {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let res: std::result::Result<(), (StatusCode, String)> = db_op(&state, move |conn| {
+        if !fleet_exists(conn, id, &tenant) {
+            return Err((StatusCode::NOT_FOUND, "编队不存在".into()));
+        }
+        let children: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM fleets WHERE parent_id=?1 AND tenant_id=?2",
+                rusqlite::params![id, &tenant],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if children > 0 {
+            return Err((
+                StatusCode::CONFLICT,
+                "编队下仍有子编队，请先删除或移动子编队".into(),
+            ));
+        }
+        conn.execute(
+            "UPDATE devices SET fleet_id=NULL WHERE fleet_id=?1 AND tenant_id=?2",
+            rusqlite::params![id, &tenant],
+        )
+        .ok();
+        conn.execute(
+            "DELETE FROM fleets WHERE id=?1 AND tenant_id=?2",
+            rusqlite::params![id, &tenant],
+        )
+        .ok();
+        Ok(())
+    })
+    .await;
+    if let Err((code, msg)) = res {
+        return (code, msg).into_response();
+    }
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "fleet_delete",
+        &auth.subject,
+        "",
+        &format!("fleet #{id}"),
+    )
+    .await;
+    ok_json(serde_json::json!({"ok": true}))
+}
+
+async fn api_fleet_assign_devices(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<i64>,
+    Json(req): Json<FleetAssign>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:write") {
+        return r;
+    }
+    if req.device_ids.len() > 500 {
+        return bad("一次最多分配 500 台设备");
+    }
+    let tenant = auth.tenant_id.clone();
+    let ids = req.device_ids.clone();
+    let res: std::result::Result<(usize, Vec<String>), (StatusCode, String)> =
+        db_op(&state, move |conn| {
+            if !fleet_exists(conn, id, &tenant) {
+                return Err((StatusCode::NOT_FOUND, "编队不存在".into()));
+            }
+            let tx = conn
+                .transaction()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let mut assigned = 0usize;
+            let mut missing = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare("UPDATE devices SET fleet_id=?1 WHERE id=?2 AND tenant_id=?3")
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                for dev in &ids {
+                    match stmt.execute(rusqlite::params![id, dev, &tenant]) {
+                        Ok(n) if n > 0 => assigned += 1,
+                        Ok(_) => missing.push(dev.clone()),
+                        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+                    }
+                }
+            }
+            tx.commit()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok((assigned, missing))
+        })
+        .await;
+    let (assigned, missing) = match res {
+        Ok(v) => v,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "fleet_assign",
+        &auth.subject,
+        "",
+        &format!("fleet #{id} devices={assigned}"),
+    )
+    .await;
+    ok_json(serde_json::json!({
+        "ok": true,
+        "assigned": assigned,
+        "not_found": missing,
+    }))
+}
+
+async fn api_fleet_unassign_device(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path((id, device_id)): Path<(i64, String)>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:write") {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let n = db_op(&state, move |conn| {
+        conn.execute(
+            "UPDATE devices SET fleet_id=NULL
+             WHERE id=?1 AND fleet_id=?2 AND tenant_id=?3",
+            rusqlite::params![&device_id, id, &tenant],
+        )
+        .unwrap_or(0)
+    })
+    .await;
+    if n == 0 {
+        return (StatusCode::NOT_FOUND, "设备不在该编队中").into_response();
+    }
+    ok_json(serde_json::json!({"ok": true}))
+}
+
+async fn api_fleet_policy(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "devices:read") {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let out: Option<serde_json::Value> = db_op(&state, move |conn| {
+        if !fleet_exists(conn, id, &tenant) {
+            return None;
+        }
+        Some(resolve_policy(conn, &tenant, Some(id)))
+    })
+    .await;
+    match out {
+        Some(p) => ok_json(serde_json::json!({
+            "ok": true,
+            "fleet_id": id,
+            "tenant_id": auth.tenant_id,
+            "policy": p,
+        })),
+        None => (StatusCode::NOT_FOUND, "编队不存在").into_response(),
+    }
+}
+
+// ============================================================
+// 会话与一次性票据（sessions / session_tickets）
+// ============================================================
+#[derive(Deserialize)]
+struct SessionCreate {
+    device_id: String,
+    #[serde(default)]
+    controller_id: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PageQuery {
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+fn session_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
+    let snap: String = r.get(6)?;
+    Ok(serde_json::json!({
+        "id": r.get::<_, String>(0)?,
+        "tenant_id": r.get::<_, String>(1)?,
+        "device_id": r.get::<_, String>(2)?,
+        "controller_id": r.get::<_, Option<String>>(3)?,
+        "kind": r.get::<_, String>(4)?,
+        "state": r.get::<_, String>(5)?,
+        "policy_snapshot": parse_policy_json(&snap),
+        "created_at": r.get::<_, i64>(7)?,
+        "ended_at": r.get::<_, Option<i64>>(8)?,
+    }))
+}
+
+const SESSION_COLS: &str = "id, tenant_id, device_id, controller_id, kind, state, policy_snapshot, created_at, ended_at";
+
+async fn api_sessions_create(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<SessionCreate>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "sessions:control") {
+        return r;
+    }
+    if let Err(e) = validate_device_id(&req.device_id, "设备 ID") {
+        return bad(e);
+    }
+    let kind = req.kind.unwrap_or_else(|| "webrtc".to_string());
+    if kind.len() > 32 || !kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return bad("kind 只允许字母数字 / -（最长 32）");
+    }
+    let tenant = auth.tenant_id.clone();
+    let device = req.device_id.clone();
+    let controller = req.controller_id.clone();
+    let id = format!("s{}", random_hex(12));
+    let id_c = id.clone();
+    let created_at = now_epoch() as i64;
+    let out: std::result::Result<serde_json::Value, (StatusCode, String)> =
+        db_op(&state, move |conn| {
+            if !device_in_tenant(conn, &device, &tenant) {
+                return Err((StatusCode::NOT_FOUND, "设备不存在".into()));
+            }
+            let fleet: Option<i64> = conn
+                .query_row(
+                    "SELECT fleet_id FROM devices WHERE id=?1",
+                    rusqlite::params![&device],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            let snapshot = resolve_policy(conn, &tenant, fleet).to_string();
+            conn.execute(
+                "INSERT INTO sessions(id, tenant_id, device_id, controller_id, kind, state,
+                    policy_snapshot, created_at)
+                 VALUES(?1,?2,?3,?4,?5,'active',?6,?7)",
+                rusqlite::params![&id_c, &tenant, &device, &controller, &kind, snapshot, created_at],
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(serde_json::json!({
+                "id": id_c,
+                "tenant_id": tenant,
+                "device_id": device,
+                "controller_id": controller,
+                "kind": kind,
+                "state": "active",
+                "policy_snapshot": parse_policy_json(&snapshot),
+                "created_at": created_at,
+                "ended_at": serde_json::Value::Null,
+            }))
+        })
+        .await;
+    let data = match out {
+        Ok(v) => v,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "session_create",
+        &auth.subject,
+        &req.device_id,
+        &format!("session={id}"),
+    )
+    .await;
+    ok_json(serde_json::json!({"ok": true, "data": data}))
+}
+
+async fn api_sessions_list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "sessions:control") {
+        return r;
+    }
+    let limit = q.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT) as i64;
+    let offset = q.offset.unwrap_or(0) as i64;
+    let tenant = auth.tenant_id.clone();
+    let (rows, total): (Vec<serde_json::Value>, i64) = db_op(&state, move |conn| {
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE tenant_id=?1",
+                rusqlite::params![&tenant],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let sql = format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE tenant_id=?1
+             ORDER BY created_at DESC LIMIT ?2 OFFSET ?3"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return (Vec::new(), total);
+        };
+        match stmt.query_map(rusqlite::params![&tenant, limit, offset], session_json) {
+            Ok(rows) => (rows.filter_map(|r| r.ok()).collect(), total),
+            Err(_) => (Vec::new(), total),
+        }
+    })
+    .await;
+    ok_json(serde_json::json!({
+        "ok": true,
+        "data": rows,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }))
+}
+
+async fn api_session_get(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "sessions:control") {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let row: Option<serde_json::Value> = db_op(&state, move |conn| {
+        conn.query_row(
+            &format!("SELECT {SESSION_COLS} FROM sessions WHERE id=?1 AND tenant_id=?2"),
+            rusqlite::params![&id, &tenant],
+            session_json,
+        )
+        .ok()
+    })
+    .await;
+    match row {
+        Some(v) => ok_json(serde_json::json!({"ok": true, "data": v})),
+        None => (StatusCode::NOT_FOUND, "会话不存在").into_response(),
+    }
+}
+
+async fn api_session_end(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "sessions:control") {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let now = now_epoch() as i64;
+    let id_c = id.clone();
+    let rows = db_op(&state, move |conn| {
+        conn.execute(
+            "UPDATE sessions SET state='ended', ended_at=?1
+             WHERE id=?2 AND tenant_id=?3 AND state='active'",
+            rusqlite::params![now, &id_c, &tenant],
+        )
+        .unwrap_or(0)
+    })
+    .await;
+    if rows == 0 {
+        // 已结束/不存在：区分返回，保证幂等调用可读
+        let exists = api_session_get(
+            State(state.clone()),
+            Extension(auth.clone()),
+            Path(id.clone()),
+        )
+        .await;
+        let status = exists.status();
+        if status == StatusCode::NOT_FOUND {
+            return exists;
+        }
+    }
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "session_end",
+        &auth.subject,
+        "",
+        &format!("session={id}"),
+    )
+    .await;
+    ok_json(serde_json::json!({"ok": true, "id": id, "state": "ended", "ended_at": now}))
+}
+
+/// 签发一次性票据：30s TTL，绑定 tenant/session/device/subject，明文只返回一次
+async fn api_session_ticket(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = require_scope(&auth, "sessions:control") {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let subject = auth.subject.clone();
+    let id_c = id.clone();
+    let out: std::result::Result<(String, i64, String), (StatusCode, String)> =
+        db_op(&state, move |conn| {
+            let sess = conn
+                .query_row(
+                    "SELECT device_id, state FROM sessions WHERE id=?1 AND tenant_id=?2",
+                    rusqlite::params![&id_c, &tenant],
+                    |r| Ok::<_, rusqlite::Error>((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .map_err(|_| (StatusCode::NOT_FOUND, "会话不存在".to_string()))?;
+            if sess.1 != "active" {
+                return Err((StatusCode::CONFLICT, "会话已结束".to_string()));
+            }
+            let (token, expires_at) = issue_session_ticket(
+                conn,
+                &id_c,
+                &tenant,
+                &sess.0,
+                &subject,
+                SESSION_TICKET_TTL_SECS,
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok((token, expires_at, sess.0))
+        })
+        .await;
+    let (ticket, expires_at, device_id) = match out {
+        Ok(v) => v,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "session_ticket",
+        &auth.subject,
+        &device_id,
+        &format!("session={id} ttl={SESSION_TICKET_TTL_SECS}s"),
+    )
+    .await;
+    ok_json(serde_json::json!({
+        "ok": true,
+        "ticket": ticket,
+        "session_id": id,
+        "device_id": device_id,
+        "tenant_id": auth.tenant_id,
+        "subject": auth.subject,
+        "ttl_secs": SESSION_TICKET_TTL_SECS,
+        "expires_at": expires_at,
+    }))
+}
+
+// ============================================================
+// 管理 API token（api_tokens）
+// ============================================================
+#[derive(Deserialize)]
+struct ApiTokenCreate {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    expires_in_secs: Option<u64>,
+}
+
+async fn api_tokens_create(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<ApiTokenCreate>,
+) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
+    let name = req.name.unwrap_or_default().trim().to_string();
+    if name.len() > 128 {
+        return bad("name 最长 128");
+    }
+    let role = match req.role.as_deref() {
+        None => ApiRole::Viewer,
+        Some(r) => match ApiRole::parse(r) {
+            Some(r) => r,
+            None => return bad("role 只支持 admin / operator / viewer"),
+        },
+    };
+    let scopes = match req.scopes {
+        Some(list) => {
+            for s in &list {
+                if !KNOWN_SCOPES.contains(&s.as_str()) {
+                    return bad(format!("未知 scope {s}"));
+                }
+            }
+            list
+        }
+        None => role.default_scopes(),
+    };
+    if scopes.is_empty() {
+        return bad("scopes 不能为空");
+    }
+    let now = now_epoch() as i64;
+    let expires_at = req
+        .expires_in_secs
+        .map(|s| now + s.clamp(60, 365 * 86_400) as i64);
+    let id = random_hex(8);
+    let secret = random_hex(24);
+    let plaintext = format!("rbt_{id}_{secret}");
+    let hash = api_token_hash(&id, &secret);
+    let tenant = auth.tenant_id.clone();
+    let scopes_str = scopes.join(",");
+    let (id_c, name_c, role_c, scopes_c, tenant_c) = (
+        id.clone(),
+        name.clone(),
+        role.as_str().to_string(),
+        scopes_str.clone(),
+        tenant.clone(),
+    );
+    let ins = db_op(&state, move |conn| {
+        conn.execute(
+            "INSERT INTO api_tokens(id, tenant_id, name, token_hash, role, scopes,
+                created_at, expires_at, revoked)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)",
+            rusqlite::params![id_c, tenant_c, name_c, hash, role_c, scopes_c, now, expires_at],
+        )
+    })
+    .await;
+    if let Err(e) = ins {
+        return bad(e.to_string());
+    }
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "token_create",
+        &auth.subject,
+        "",
+        &format!("token={id} role={} scopes={scopes_str}", role.as_str()),
+    )
+    .await;
+    // 明文只在创建响应里出现一次
+    ok_json(serde_json::json!({
+        "ok": true,
+        "id": id,
+        "token": plaintext,
+        "name": name,
+        "role": role.as_str(),
+        "scopes": scopes,
+        "expires_at": expires_at,
+    }))
+}
+
+async fn api_tokens_list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let now = now_epoch() as i64;
+    let rows: Vec<serde_json::Value> = db_op(&state, move |conn| {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name, role, scopes, created_at, expires_at, revoked, last_used_at
+             FROM api_tokens WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 500",
+        ) else {
+            return Vec::new();
+        };
+        match stmt.query_map(rusqlite::params![&tenant], |r| {
+            let expires: Option<i64> = r.get(5)?;
+            let revoked: i64 = r.get(6)?;
+            let scopes: String = r.get(3)?;
+            let status = if revoked != 0 {
+                "revoked"
+            } else if expires.map(|e| e <= now).unwrap_or(false) {
+                "expired"
+            } else {
+                "active"
+            };
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "role": r.get::<_, String>(2)?,
+                "scopes": scopes.split(',').filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+                "created_at": r.get::<_, i64>(4)?,
+                "expires_at": expires,
+                "revoked": revoked != 0,
+                "status": status,
+                "last_used_at": r.get::<_, Option<i64>>(7)?,
+            }))
+        }) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    })
+    .await;
+    ok_json(serde_json::json!({"ok": true, "data": rows}))
+}
+
+async fn api_tokens_revoke(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(r) = require_admin(&auth) {
+        return r;
+    }
+    let tenant = auth.tenant_id.clone();
+    let id_c = id.clone();
+    let n = db_op(&state, move |conn| {
+        conn.execute(
+            "UPDATE api_tokens SET revoked=1 WHERE id=?1 AND tenant_id=?2",
+            rusqlite::params![&id_c, &tenant],
+        )
+        .unwrap_or(0)
+    })
+    .await;
+    if n == 0 {
+        return (StatusCode::NOT_FOUND, "token 不存在").into_response();
+    }
+    audit_in(
+        &state,
+        Some(&auth.tenant_id),
+        "token_revoke",
+        &auth.subject,
+        "",
+        &format!("token={id}"),
+    )
+    .await;
+    ok_json(serde_json::json!({"ok": true, "id": id, "revoked": true}))
 }
 
 // ============================================================
@@ -2687,31 +4589,105 @@ admin_page!(page_audit, "../web/audit.html");
 admin_page!(page_access, "../web/access.html");
 
 // ============================================================
-// Basic Auth 中间件（仅保护 /api/v1/*）
+// 统一鉴权中间件（保护 /api/v1/* 与 /admin/*）
+// Basic 管理员 → default 租户 admin（行为与旧版一致）
+// Bearer rbt_* → api_tokens 表，租户/角色/scopes 全部来自 token 记录
 // ============================================================
 use axum::middleware;
 
-async fn admin_middleware(
+fn basic_auth_context(state: &AppState, b64: &str) -> Option<AuthContext> {
+    let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()?;
+    let s = String::from_utf8_lossy(&decoded);
+    let (u, p) = s.split_once(':')?;
+    if const_eq(u, &state.admin.0) && const_eq(p, &state.admin.1) {
+        Some(AuthContext::basic_admin(u))
+    } else {
+        None
+    }
+}
+
+/// Bearer token 校验：库内只有 hash，按 id 取出后做常量时间比较
+async fn bearer_auth_context(state: &AppState, raw: &str) -> Option<AuthContext> {
+    let (id, secret) = parse_api_token(raw)?;
+    let id_c = id.to_string();
+    let expect = api_token_hash(id, secret);
+    let now = now_epoch() as i64;
+    let found = db_op(state, move |conn| {
+        conn.query_row(
+            "SELECT tenant_id, role, scopes, revoked, expires_at, token_hash
+             FROM api_tokens WHERE id=?1",
+            rusqlite::params![&id_c],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .ok()
+    })
+    .await;
+
+    let (tenant_id, role, scopes, revoked, expires_at, stored_hash) = found?;
+    if revoked != 0 {
+        return None;
+    }
+    if let Some(exp) = expires_at
+        && exp <= now
+    {
+        return None;
+    }
+    if !const_eq(&stored_hash, &expect) {
+        return None;
+    }
+    // 命中才更新 last_used_at（60s 采样，避免每个请求都写库）
+    let id_c = id.to_string();
+    db_op(state, move |conn| {
+        conn.execute(
+            "UPDATE api_tokens SET last_used_at=?2
+             WHERE id=?1 AND (last_used_at IS NULL OR last_used_at < ?3)",
+            rusqlite::params![&id_c, now, now - 60],
+        )
+        .ok()
+    })
+    .await;
+    let role = ApiRole::parse(&role).unwrap_or(ApiRole::Viewer);
+    let scopes: Vec<String> = scopes
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    Some(AuthContext {
+        tenant_id,
+        subject: format!("token:{id}"),
+        role,
+        scopes,
+        auth_kind: AuthKind::Bearer,
+    })
+}
+
+async fn auth_middleware(
     State(state): State<AppState>,
     headers: HeaderMap,
-    req: axum::http::Request<Body>,
+    mut req: axum::http::Request<Body>,
     next: middleware::Next,
 ) -> Response {
-    let (u, p) = (state.admin.0.clone(), state.admin.1.clone());
-    if let Some(v) = headers.get("authorization") {
-        if let Ok(s) = v.to_str() {
-            if let Some(rest) = s.strip_prefix("Basic ") {
-                if let Ok(decoded) =
-                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, rest)
-                {
-                    let s = String::from_utf8_lossy(&decoded);
-                    if let Some((a, b)) = s.split_once(':') {
-                        if a == u && b == p {
-                            return next.run(req).await;
-                        }
-                    }
-                }
+    if let Some(raw) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(rest) = raw.strip_prefix("Basic ") {
+            if let Some(ctx) = basic_auth_context(&state, rest) {
+                req.extensions_mut().insert(ctx);
+                return next.run(req).await;
             }
+        } else if let Some(rest) = raw.strip_prefix("Bearer ")
+            && let Some(ctx) = bearer_auth_context(&state, rest.trim()).await
+        {
+            req.extensions_mut().insert(ctx);
+            return next.run(req).await;
         }
     }
     Response::builder()
@@ -2961,7 +4937,7 @@ fn trace_flush(n: usize) {
 /// 构建 HTTP 路由（信令 WS + 管理 REST + 自动更新）。
 /// 提取为独立函数以便集成测试直接构造 AppState 后调用。
 fn build_app(state: AppState) -> Router {
-    // API 子路由（带 Basic Auth 保护）
+    // API 子路由（统一鉴权：Basic 管理员或 Bearer token）
     let api = Router::new()
         .route("/grants", post(api_grants_create).get(api_grants_list))
         // 只允许 DELETE：撤销是写操作，若同时接受 GET，浏览器会自动回发 Basic Auth
@@ -2987,12 +4963,45 @@ fn build_app(state: AppState) -> Router {
             post(api_ssh_keys_create).get(api_ssh_keys_list),
         )
         .route("/ssh-keys/{id}", axum::routing::delete(api_ssh_keys_revoke))
+        // 多租户
+        .route(
+            "/tenants",
+            post(api_tenants_create).get(api_tenants_list),
+        )
+        .route(
+            "/tenants/{id}",
+            get(api_tenant_get)
+                .patch(api_tenant_patch)
+                .delete(api_tenant_delete),
+        )
+        // 设备编队
+        .route("/fleets", post(api_fleets_create).get(api_fleets_list))
+        .route(
+            "/fleets/{id}",
+            get(api_fleet_get)
+                .patch(api_fleet_patch)
+                .delete(api_fleet_delete),
+        )
+        .route("/fleets/{id}/devices", post(api_fleet_assign_devices))
+        .route(
+            "/fleets/{id}/devices/{device_id}",
+            delete(api_fleet_unassign_device),
+        )
+        .route("/fleets/{id}/policy", get(api_fleet_policy))
+        // 会话与一次性票据
+        .route("/sessions", post(api_sessions_create).get(api_sessions_list))
+        .route("/sessions/{id}", get(api_session_get))
+        .route("/sessions/{id}/end", post(api_session_end))
+        .route("/sessions/{id}/ticket", post(api_session_ticket))
+        // 管理 API token
+        .route("/tokens", post(api_tokens_create).get(api_tokens_list))
+        .route("/tokens/{id}", delete(api_tokens_revoke))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            admin_middleware,
+            auth_middleware,
         ));
 
-    // 管理端网页（同样 Basic Auth 保护；浏览器会弹登录框）
+    // 管理端网页（同样鉴权保护；浏览器会弹 Basic 登录框）
     let admin = Router::new()
         .route("/", get(admin_root))
         .route("/devices", get(page_devices))
@@ -3002,7 +5011,7 @@ fn build_app(state: AppState) -> Router {
         .route("/access", get(page_access))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            admin_middleware,
+            auth_middleware,
         ));
 
     Router::new()
@@ -4048,6 +6057,645 @@ mod tests {
         assert_eq!(v["data"]["counters"]["ai_audit_accepted"], 1);
         assert_eq!(v["data"]["counters"]["ai_audit_duplicates"], 1);
         assert_eq!(v["data"]["counters"]["ai_audit_rejected"], 1);
+    }
+
+    // ---------- Phase 1：多租户 / Fleet / Token / Session 票据 / 分页 ----------
+
+    /// 通用请求构造：method + 可选 body + 可选 Authorization 头
+    async fn send(
+        state: AppState,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        auth: Option<&str>,
+    ) -> (StatusCode, Vec<u8>) {
+        let app = build_app(state);
+        let mut req = Request::builder().uri(path).method(method);
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        if let Some(a) = auth {
+            req = req.header("authorization", a);
+        }
+        let payload = body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty);
+        let resp = app.oneshot(req.body(payload).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, bytes)
+    }
+
+    fn bearer(t: &str) -> String {
+        format!("Bearer {t}")
+    }
+
+    fn seed_device(state: &AppState, id: &str, tenant: &str, fleet: Option<i64>) {
+        let conn = state.db.lock();
+        conn.execute(
+            "INSERT INTO devices(id, role, created_at, last_seen, tenant_id, fleet_id)
+             VALUES(?1,'controlled',0,0,?2,?3)",
+            rusqlite::params![id, tenant, fleet],
+        )
+        .unwrap();
+    }
+
+    /// 直接写库造 API token（等价于 POST /api/v1/tokens 返回的明文）
+    fn seed_api_token(
+        state: &AppState,
+        id: &str,
+        secret: &str,
+        tenant: &str,
+        role: &str,
+        scopes: &str,
+        expires_at: Option<i64>,
+    ) -> String {
+        let conn = state.db.lock();
+        conn.execute(
+            "INSERT INTO api_tokens(id, tenant_id, name, token_hash, role, scopes,
+                created_at, expires_at, revoked)
+             VALUES(?1,?2,'test',?3,?4,?5,?6,?7,0)",
+            rusqlite::params![
+                id,
+                tenant,
+                api_token_hash(id, secret),
+                role,
+                scopes,
+                now_epoch() as i64,
+                expires_at
+            ],
+        )
+        .unwrap();
+        format!("rbt_{id}_{secret}")
+    }
+
+    fn device_ids(body: &[u8]) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn basic_auth_backward_compatible() {
+        let state = test_state();
+        // 旧 Basic 行为不变：读设备、读状态都放行
+        let (s, _) = get(state.clone(), "/api/v1/devices", true).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, body) = get(state.clone(), "/api/v1/status", true).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["data"]["db_ok"], true);
+        // 管理端页面同样可用
+        let (s, _) = get(state.clone(), "/admin/devices", true).await;
+        assert_eq!(s, StatusCode::OK);
+        // 错误口令 / 无凭据 → 401
+        let bad = format!(
+            "Basic {}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "admin:wrong")
+        );
+        let (s, _) = send(state.clone(), "GET", "/api/v1/devices", None, Some(&bad)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _) = get(state, "/api/v1/devices", false).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn tenant_isolation_devices_and_audit() {
+        let state = test_state();
+        let (s, _) = post_json(
+            state.clone(),
+            "/api/v1/tenants",
+            &serde_json::json!({"id": "t1", "name": "租户一"}).to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        seed_device(&state, "200000001", "t1", None);
+        seed_device(&state, "200000002", "default", None);
+
+        // default 管理员看不到 t1 的设备
+        let (s, body) = get(state.clone(), "/api/v1/devices", true).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(device_ids(&body), vec!["200000002".to_string()]);
+
+        // t1 的 token 只看得到 t1 的设备
+        let tok = seed_api_token(
+            &state,
+            "tk0001",
+            "secretsecretsecret1",
+            "t1",
+            "viewer",
+            "devices:read",
+            None,
+        );
+        let (s, body) = send(
+            state.clone(),
+            "GET",
+            "/api/v1/devices",
+            None,
+            Some(&bearer(&tok)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(device_ids(&body), vec!["200000001".to_string()]);
+
+        // 跨租户读租户详情被拒
+        let (s, _) = send(
+            state.clone(),
+            "GET",
+            "/api/v1/tenants/default",
+            None,
+            Some(&bearer(&tok)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        // 审计按租户过滤
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "INSERT INTO audit(ts, event, actor, peer, detail, tenant_id)
+                 VALUES(0,'t1_only','x','','','t1')",
+                [],
+            )
+            .unwrap();
+        }
+        let (_, body) = get(state.clone(), "/api/v1/audit", true).await;
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let events: Vec<&str> = v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["event"].as_str().unwrap())
+            .collect();
+        assert!(!events.contains(&"t1_only"), "default 审计不应看到 t1 记录");
+    }
+
+    #[tokio::test]
+    async fn token_scope_and_revocation_enforced() {
+        let state = test_state();
+        seed_controlled(&state, "200000002");
+        let tok = seed_api_token(
+            &state,
+            "view1",
+            "secretsecretsecret1",
+            "default",
+            "viewer",
+            "devices:read",
+            None,
+        );
+        let h = bearer(&tok);
+        // viewer：可读设备
+        let (s, _) = send(state.clone(), "GET", "/api/v1/devices", None, Some(&h)).await;
+        assert_eq!(s, StatusCode::OK);
+        // viewer：不能写授权
+        let body = serde_json::json!({
+            "controller_id": "100000001", "controlled_id": "200000002", "duration_secs": 60
+        })
+        .to_string();
+        let (s, _) = send(state.clone(), "POST", "/api/v1/grants", Some(&body), Some(&h)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // viewer：不能管理 token
+        let (s, _) = send(state.clone(), "GET", "/api/v1/tokens", None, Some(&h)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // 撤销后立刻失效（401）
+        let (s, _) = delete(state.clone(), "/api/v1/tokens/view1", true).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = send(state.clone(), "GET", "/api/v1/devices", None, Some(&h)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn token_expired_rejected() {
+        let state = test_state();
+        let tok = seed_api_token(
+            &state,
+            "exp1",
+            "secretsecretsecret1",
+            "default",
+            "admin",
+            "admin",
+            Some(now_epoch() as i64 - 1),
+        );
+        let (s, _) = send(state, "GET", "/api/v1/devices", None, Some(&bearer(&tok))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn token_create_returns_plaintext_once() {
+        let state = test_state();
+        let (s, body) = post_json(
+            state.clone(),
+            "/api/v1/tokens",
+            &serde_json::json!({"name": "ci", "role": "operator"}).to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let plain = v["token"].as_str().unwrap().to_string();
+        assert!(plain.starts_with("rbt_"), "token 必须带 rbt_ 前缀");
+        assert_eq!(v["role"], "operator");
+        let (id, stored) = {
+            let conn = state.db.lock();
+            let id: String = conn
+                .query_row("SELECT id FROM api_tokens LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            let hash: String = conn
+                .query_row(
+                    "SELECT token_hash FROM api_tokens WHERE id=?1",
+                    rusqlite::params![&id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (id, hash)
+        };
+        assert_ne!(stored, plain, "库内不得保存明文 token");
+        assert_eq!(
+            stored,
+            sha256_hex(&plain.trim_start_matches("rbt_").replacen('_', ":", 1))
+        );
+        // 明文 token 可正常鉴权，列表里不出现 hash
+        let (s, _) = send(
+            state.clone(),
+            "GET",
+            "/api/v1/devices",
+            None,
+            Some(&bearer(&plain)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, body) = get(state, "/api/v1/tokens", true).await;
+        assert!(!String::from_utf8_lossy(&body).contains(&stored));
+        assert!(id.len() >= 8);
+    }
+
+    #[tokio::test]
+    async fn session_ticket_single_use_and_expiry() {
+        let state = test_state();
+        seed_controlled(&state, "200000002");
+        let (s, body) = post_json(
+            state.clone(),
+            "/api/v1/sessions",
+            &serde_json::json!({"device_id": "200000002"}).to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let sid = v["data"]["id"].as_str().unwrap().to_string();
+        assert_eq!(v["data"]["state"], "active");
+
+        let (s, body) = post_json(
+            state.clone(),
+            &format!("/api/v1/sessions/{sid}/ticket"),
+            "{}",
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ttl_secs"], 30, "票据 TTL 固定 30 秒");
+        assert_eq!(v["tenant_id"], "default");
+        assert_eq!(v["subject"], "admin");
+        let ticket = v["ticket"].as_str().unwrap().to_string();
+
+        // 首次消费成功
+        let first = {
+            let conn = state.db.lock();
+            consume_session_ticket(&conn, &ticket, &sid, "default", "admin")
+        };
+        assert!(first.is_ok());
+        // 二次消费失败（一次性）
+        let second = {
+            let conn = state.db.lock();
+            consume_session_ticket(&conn, &ticket, &sid, "default", "admin")
+        };
+        assert_eq!(second.err(), Some("consumed"));
+
+        // 已过期票据
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "INSERT INTO session_tickets(token_hash, session_id, tenant_id, device_id,
+                    subject, created_at, expires_at)
+                 VALUES(?1,?2,'default','200000002','admin',0,?3)",
+                rusqlite::params![sha256_hex("expired-token"), sid, now_epoch() as i64 - 1],
+            )
+            .unwrap();
+        }
+        let expired = {
+            let conn = state.db.lock();
+            verify_session_ticket(&conn, "expired-token")
+        };
+        assert_eq!(expired.err(), Some("expired"));
+
+        // 绑定校验：换租户/换 subject 都不通过
+        let (_, body) = post_json(
+            state.clone(),
+            &format!("/api/v1/sessions/{sid}/ticket"),
+            "{}",
+            true,
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let t2 = v["ticket"].as_str().unwrap().to_string();
+        let mismatched = {
+            let conn = state.db.lock();
+            consume_session_ticket(&conn, &t2, &sid, "other", "admin")
+        };
+        assert_eq!(mismatched.err(), Some("mismatched"));
+    }
+
+    #[tokio::test]
+    async fn session_lifecycle_and_ended_ticket_rejected() {
+        let state = test_state();
+        seed_controlled(&state, "200000002");
+        let (_, body) = post_json(
+            state.clone(),
+            "/api/v1/sessions",
+            &serde_json::json!({"device_id": "200000002", "controller_id": "100000001"})
+                .to_string(),
+            true,
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let sid = v["data"]["id"].as_str().unwrap().to_string();
+
+        let (s, body) = get(state.clone(), "/api/v1/sessions", true).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["total"], 1);
+        assert_eq!(v["data"][0]["id"], sid.as_str());
+
+        let (s, _) = post_json(state.clone(), &format!("/api/v1/sessions/{sid}/end"), "{}", true).await;
+        assert_eq!(s, StatusCode::OK);
+        // 结束后不能再签发票据
+        let (s, _) = post_json(
+            state.clone(),
+            &format!("/api/v1/sessions/{sid}/ticket"),
+            "{}",
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        let (s, body) = get(state.clone(), &format!("/api/v1/sessions/{sid}"), true).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["data"]["state"], "ended");
+    }
+
+    #[tokio::test]
+    async fn fleet_crud_and_policy_inheritance() {
+        let state = test_state();
+        // 租户默认策略
+        let (s, _) = send(
+            state.clone(),
+            "PATCH",
+            "/api/v1/tenants/default",
+            Some(&serde_json::json!({"policy": {"b": {"z": 0}, "c": 3}}).to_string()),
+            Some(&basic_auth_header()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
+        let (s, body) = post_json(
+            state.clone(),
+            "/api/v1/fleets",
+            &serde_json::json!({"name": "root", "policy": {"a": 1, "b": {"x": 1}}}).to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let root: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let root_id = root["id"].as_i64().unwrap();
+
+        let (s, body) = post_json(
+            state.clone(),
+            "/api/v1/fleets",
+            &serde_json::json!({"name": "child", "parent_id": root_id,
+                "policy": {"b": {"y": 2}}})
+            .to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let child: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let child_id = child["id"].as_i64().unwrap();
+
+        // 继承：tenant → root → child 深合并
+        let (s, body) = get(state.clone(), &format!("/api/v1/fleets/{child_id}/policy"), true).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["policy"]["a"], 1);
+        assert_eq!(v["policy"]["b"]["x"], 1);
+        assert_eq!(v["policy"]["b"]["y"], 2);
+        assert_eq!(v["policy"]["b"]["z"], 0);
+        assert_eq!(v["policy"]["c"], 3);
+
+        // 设备分配
+        seed_device(&state, "200000003", "default", None);
+        let (s, body) = post_json(
+            state.clone(),
+            &format!("/api/v1/fleets/{child_id}/devices"),
+            &serde_json::json!({"device_ids": ["200000003", "299999999"]}).to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["assigned"], 1);
+        assert_eq!(v["not_found"][0], "299999999");
+
+        let (_, body) = get(state.clone(), "/api/v1/devices", true).await;
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["data"][0]["fleet_id"], child_id);
+
+        // 解除分配
+        let (s, _) = delete(
+            state.clone(),
+            &format!("/api/v1/fleets/{child_id}/devices/200000003"),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
+        // 有子编队时不能删父编队
+        let (s, _) = delete(state.clone(), &format!("/api/v1/fleets/{root_id}"), true).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        let (s, _) = delete(state.clone(), &format!("/api/v1/fleets/{child_id}"), true).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = delete(state.clone(), &format!("/api/v1/fleets/{root_id}"), true).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn devices_pagination_and_total() {
+        let state = test_state();
+        for (i, id) in ["200000011", "200000012", "200000013", "200000014", "200000015"]
+            .iter()
+            .enumerate()
+        {
+            let conn = state.db.lock();
+            conn.execute(
+                "INSERT INTO devices(id, role, created_at, last_seen, tenant_id)
+                 VALUES(?1,'controlled',0,?2,'default')",
+                rusqlite::params![id, i as i64 + 1],
+            )
+            .unwrap();
+        }
+        // 带参数：分页响应含 total/limit/offset
+        let (s, body) = get(state.clone(), "/api/v1/devices?limit=2&offset=1", true).await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["total"], 5);
+        assert_eq!(v["limit"], 2);
+        assert_eq!(v["offset"], 1);
+        assert_eq!(v["data"].as_array().unwrap().len(), 2);
+
+        // 无参数：保持旧响应形状（没有 total 字段），且返回全量
+        let (_, body) = get(state.clone(), "/api/v1/devices", true).await;
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(v.get("total").is_none());
+        assert_eq!(v["data"].as_array().unwrap().len(), 5);
+
+        // 超过上限被压到 500
+        let (_, body) = get(state.clone(), "/api/v1/devices?limit=9999", true).await;
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["limit"], 500);
+    }
+
+    #[tokio::test]
+    async fn tenant_crud_and_delete_guard() {
+        let state = test_state();
+        let (s, _) = post_json(
+            state.clone(),
+            "/api/v1/tenants",
+            &serde_json::json!({"id": "acme", "name": "Acme"}).to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // 重复创建 409
+        let (s, _) = post_json(
+            state.clone(),
+            "/api/v1/tenants",
+            &serde_json::json!({"id": "acme", "name": "Acme"}).to_string(),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        // PATCH 名称与策略
+        let (s, body) = send(
+            state.clone(),
+            "PATCH",
+            "/api/v1/tenants/acme",
+            Some(&serde_json::json!({"name": "Acme 2", "policy": {"k": "v"}}).to_string()),
+            Some(&basic_auth_header()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["data"]["name"], "Acme 2");
+        assert_eq!(v["data"]["policy"]["k"], "v");
+        // default 不可删除
+        let (s, _) = delete(state.clone(), "/api/v1/tenants/default", true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        // 有设备时不可删
+        seed_device(&state, "200000021", "acme", None);
+        let (s, _) = delete(state.clone(), "/api/v1/tenants/acme", true).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        {
+            let conn = state.db.lock();
+            conn.execute("DELETE FROM devices WHERE tenant_id='acme'", []).unwrap();
+        }
+        let (s, _) = delete(state.clone(), "/api/v1/tenants/acme", true).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn old_database_upgrades_in_place() {
+        // 模拟 p0 版本的旧库：devices 没有 tenant_id/fleet_id，其它表也没有 tenant_id
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE devices (
+                id TEXT PRIMARY KEY, role TEXT NOT NULL, pubkey TEXT, hostname TEXT,
+                busy INTEGER NOT NULL DEFAULT 0, created_at INTEGER, last_seen INTEGER
+            );
+            CREATE TABLE grants (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, controller_id TEXT NOT NULL,
+                controlled_id TEXT NOT NULL, start_at INTEGER NOT NULL, end_at INTEGER NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0, note TEXT, created_at INTEGER,
+                CHECK (start_at < end_at)
+            );
+            CREATE TABLE audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL,
+                actor TEXT, peer TEXT, detail TEXT
+            );
+            CREATE TABLE enroll_tokens (
+                token TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL, max_uses INTEGER NOT NULL DEFAULT 1,
+                used_count INTEGER NOT NULL DEFAULT 0, used_at INTEGER, used_ip TEXT
+            );
+            CREATE TABLE ssh_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, controller_id TEXT NOT NULL,
+                pubkey TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE ai_audit (
+                stream_id TEXT NOT NULL, seq INTEGER NOT NULL, ts INTEGER NOT NULL,
+                prev_hash TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL, received_at INTEGER NOT NULL,
+                PRIMARY KEY(stream_id, seq)
+            );
+            INSERT INTO devices(id, role, created_at, last_seen)
+                VALUES('200000099','controlled',1,2);
+            INSERT INTO audit(ts, event) VALUES(1,'legacy_event');",
+        )
+        .unwrap();
+
+        // 升级：新列补齐、default 租户落库、历史数据保留
+        db_init(&conn).unwrap();
+        let cols = table_columns(&conn, "devices");
+        assert!(cols.contains("tenant_id") && cols.contains("fleet_id"));
+        for t in ["grants", "audit", "enroll_tokens", "ssh_keys", "ai_audit"] {
+            assert!(table_columns(&conn, t).contains("tenant_id"), "{t} 缺少 tenant_id");
+        }
+        let tenant: String = conn
+            .query_row("SELECT tenant_id FROM devices WHERE id='200000099'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(tenant, DEFAULT_TENANT);
+        let legacy_tenant: String = conn
+            .query_row("SELECT tenant_id FROM audit WHERE event='legacy_event'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(legacy_tenant, DEFAULT_TENANT);
+        let default_tenant: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tenants WHERE id=?1",
+                rusqlite::params![DEFAULT_TENANT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(default_tenant, 1);
+
+        // 幂等：重复初始化不报错、不重复插租户
+        db_init(&conn).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tenants", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     // ---------- WebSocket 集成测试（真实 listener + tokio-tungstenite） ----------
