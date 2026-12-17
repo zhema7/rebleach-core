@@ -15,6 +15,9 @@ mod child;
 // L2 子会话 PoC（WTSEnableChildSessions / WTSGetChildSessionId）
 #[cfg(all(feature = "agent", windows))]
 mod child_session;
+// Phase 0 座位隔离可证伪 PoC（独立 desktop / 子会话 vs 注入路径对比）
+#[cfg(all(feature = "agent", windows))]
+mod seat_isolation;
 #[cfg(feature = "controller")]
 mod ai;
 #[cfg(feature = "controller")]
@@ -186,6 +189,9 @@ fn main() {
         }
         if args.iter().any(|a| a == "--child-session-poc") {
             std::process::exit(child_session::run_cli());
+        }
+        if args.iter().any(|a| a == "--seat-isolation-poc") {
+            std::process::exit(seat_isolation::run_cli(&args));
         }
         if args.iter().any(|a| a == "--service") {
             if let Err(e) = service::run() {

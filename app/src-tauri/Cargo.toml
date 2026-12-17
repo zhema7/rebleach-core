@@ -83,6 +83,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     # 子会话 PoC（child_session.rs）：动态解析 wtsapi32 导出
     "Win32_System_LibraryLoader",
+    # 座位隔离 PoC（seat_isolation.rs）：CreateDesktop / SetThreadDesktop / 跨桌面枚举
+    "Win32_System_StationsAndDesktops",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
