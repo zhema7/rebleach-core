@@ -6,7 +6,7 @@
 
 **把任意一台 Windows 变成随手可用的远程工作站。**
 
-低延迟画面、无人值守 Agent、命令行与 SSH 自动化，一套协议全部打通。
+低延迟画面、无人值守 Agent、命令行与 SSH 自动化、浏览器只读查看与录制，一套协议全部打通。
 
 [English](README.en.md) · [使用说明](docs/Rebleach-使用说明.md) · [部署服务端](#运行服务端) · [命令行接入](#命令行-ssh-接入)
 
@@ -54,6 +54,11 @@
   无 GPU、无 WGC 的老系统也能出画面。
 - **GPU 下采样 + H.264 编码**：采集纹理直接在显卡上缩放到目标分辨率再编码，避免 CPU 逐像素拷贝；
   码率与帧率可实时调整。
+- **NV12 直出**：WGC 支持时 GPU 直接输出 NV12 给编码器，省掉 BGRA 回读与逐像素转换；
+  驱动转换连续失败 3 次自动回退 BGRA（`REBLEACH_CAPTURE_FMT=bgra` 可强制验证回退路径）。
+- **高刷屏帧率节流**：在 GPU 缩放与回读之前按目标帧率丢帧，144Hz 屏不再逐帧全屏回读。
+- **自适应积压**：编码队列按 RTT / 丢包 / 排队时长在 60～150ms 间自适应，替代固定阈值。
+- **可选硬件编码**：`--features hw-h264` 启用 Media Foundation 硬件 H.264，失败自动回退 openh264。
 - **多显示器支持**：主控端下拉可切换采集目标；虚拟屏在列表中带 `💻` 标识。
 - **虚拟屏远程增删**：被控端通过 usbmmidd 驱动的 `IOCTL_PLUG` 插 / 拔虚拟显示器，
   插入后自动把新屏紧贴到物理屏右侧，避免桌面坐标空洞导致鼠标「撞墙」跨不过去。
@@ -70,6 +75,21 @@
 - **多 STUN 候选**：提升对称 NAT 场景下的直连成功率。
 - **局域网直连模式**：UDP 广播发现 + 被控端内置迷你信令，同一网段无需公网即可连接，并用局域网验证码鉴权。
 - **断线自动重连**、锁屏期间会话保活（不拆会话，解锁后无需重新注册）。
+
+### 只读查看与录制
+- **Web 只读查看端**：服务端签发一次性会话票据（30 秒，`mode:"view"`），浏览器打开
+  `/viewer?ticket=…` 即可在既有信令 WebSocket 上接收 H.264 与 PCM，无需安装客户端、无需 WebRTC。
+- **从协议层禁止注入**：查看端只允许 `hello` / `ping` / `request_keyframe` / `media_feedback`，
+  键鼠、剪贴板、终端、文件等消息在服务端与被控端两侧都会被拒绝。
+- **RBF1 媒体帧**：22 字节头（kind / 关键帧 / 分片 / seq / 时间戳 / 分辨率或采样率），
+  视频为 Annex-B H.264，音频为 48kHz 双声道 s16le，超限按 `seq` 分片。
+- **独立录制端 `rebleach-recorder`**：凭 `mode:"record"` 票据连接，H.264 **不转码**直封 MP4
+  （仅视频轨），音频单独写 WAV / Ogg，默认 300 秒或 2GiB 分段，断线重连从下一个关键帧续录。
+- **录制不阻塞会话**：写盘在独立线程 + 有界队列，磁盘慢或写失败只丢帧并计数。
+- **系统声音**：WASAPI loopback 采集并自动重采样到 48kHz；启用 `opus` feature 时按 `AFOP`
+  包发送，未启用或旧对端仍走兼容的裸 PCM。
+- **采集管线互斥**：同一被控端不会同时运行 Web 推流与 WebRTC 主控会话；主控端接入时暂停推流，
+  最后一个主控端断开后自动恢复。
 
 ### 终端与命令行自动化
 - **`exec`**：远程执行一次性命令，返回被控端真实退出码与纯文本输出（自动切 UTF-8，无 ANSI 残留）。
@@ -88,6 +108,9 @@
 - **内置管理网页**：`/admin` 下的设备、授权、出包、审计与接入配置页面，Basic Auth 保护。
 - **TURN REST 临时凭据**：服务端用 `static-auth-secret` 签发短期 TURN 账号，避免长期密钥下发到客户端。
 - 设备身份使用 **Ed25519** 密钥对签名，不依赖可猜测的设备编号。
+- **编队与 API Token**：`/api/v1/fleets` 支持按编队分配设备与策略；API Token 与一次性会话票据
+  在库内只存 SHA-256 摘要，可随时吊销。
+- **只读查看页**：`/viewer` 凭票据访问，服务端按设备做进程内媒体扇出，多 viewer 共享同一编码流。
 
 ### 分发与更新
 - Tauri 打包两个独立安装包：`Rebleach Controller`（主控）与 `Rebleach Agent`（被控）。
@@ -102,6 +125,10 @@
 |---|---|
 | 信令与媒体分离 | H.264 帧不经过 Tauri IPC，而是本地 `127.0.0.1` WebSocket 二进制通道直送前端，省掉 JSON 序列化与 base64 的 CPU 开销 |
 | 采集缓冲复用 | 帧池 + 回读缓冲池，每帧复用已分配的 `Vec`，避免 1080p 下每帧约 9 MB 的反复分配 |
+| RBF1 单跳媒体 | Web 查看端不走 WebRTC，直接在信令 WS 上发 22 字节头的 H.264 / PCM 帧；服务端只校验长度与 kind 后按设备扇出 |
+| 无转码录制 | H.264 Annex-B 只做 NAL 重打包（Annex-B → AVCC）直封 MP4，避免二次编码的 CPU 与画质损失 |
+| NV12 直出 | GPU 缩放后直接输出 NV12 给编码器，省掉 BGRA 回读与逐像素转换；连续失败自动回退 |
+| 自适应积压 | 编码队列按 RTT / 丢包 / 排队时长动态调整，替代固定阈值，兼顾延迟与抗抖动 |
 | 会话 0 → 用户会话 | 服务以 SYSTEM 身份运行，用 `CreateProcessAsUser` 在登录会话中派生托盘 Agent，既保证开机自启/无窗口常驻，又能操作真实桌面 |
 | DPI 正确的输入注入 | 采集端把「编码帧坐标 → 物理坐标」的缩放与屏原点通过 `set_mapping` 下发给注入模块 |
 | 显示布局 API | 虚拟屏排布走 `QueryDisplayConfig` + `SetDisplayConfig`（path/mode 数组），而不是会被 IDD 驱动回滚的 `ChangeDisplaySettingsEx` |
@@ -117,11 +144,16 @@ rebleach-core/
 ├── client/                 跨平台核心库（会话、WebRTC、采集、注入、协议）+ CLI
 │   ├── src/cli.rs          命令行子命令（exec / tunnel / ssh-config / setup ...）
 │   ├── src/sshd.rs         内置 SSH 服务端与公钥同步
-│   ├── src/bin/            rebleach-client / rebleach-proxy
+│   ├── src/rbf1.rs         RBF1 媒体帧格式（Web 查看端 / 录制端）
+│   ├── src/webviewer.rs    Web 只读推流（不建 WebRTC）
+│   ├── src/recorder.rs     录制落盘：MP4 直封、WAV/Ogg、分段与审计
+│   ├── src/audio*.rs       系统声音采集（WASAPI loopback）与 Opus 帧格式
+│   ├── src/hwenc.rs        可选硬件 H.264 编码（Media Foundation）
+│   ├── src/bin/            rebleach-client / rebleach-proxy / rebleach-recorder
 │   └── examples/           CLI / 局域网端到端测试
 ├── server/                 信令 / 管理服务（axum）
-│   ├── src/main.rs         服务端与公开接入路由（/bootstrap/*、/agent/ssh-keys）
-│   └── web/                管理网页（devices / grants / packages / audit / access）
+│   ├── src/main.rs         信令、管理 API（fleets / tokens / sessions / ticket）与公开接入路由
+│   └── web/                管理网页 + /viewer 只读查看页 + 本地 mock
 ├── app/
 │   ├── src-tauri/          Tauri 主控端与被控端 Agent
 │   │   ├── src/
@@ -137,7 +169,7 @@ rebleach-core/
 │   ├── ui/                 主控端前端（原生 HTML/JS）
 │   ├── ui-agent/           Agent 空窗口
 │   └── ui-shim/            UIAccess 辅助进程
-├── docs/                   使用说明与部署文档
+├── docs/                   使用说明、部署文档与 Phase 2 Web 查看端协议
 └── Cargo.toml              workspace（Rust 2024）
 ```
 
@@ -150,6 +182,12 @@ rebleach-core/
 ```bash
 # 核心库 / 服务端
 cargo build --release
+
+# 可选：系统声音 Opus（需 libopus；Windows 放 opus.lib + opus.dll）
+cargo build --release --features opus
+
+# 可选：Windows 硬件 H.264 编码（Media Foundation，默认关闭，失败自动回退）
+cargo build --release --features hw-h264
 
 # 主控端安装包
 cd app
@@ -208,6 +246,28 @@ cargo run -p rebleach-server --release -- \
 令牌单次有效、到期自动失效；未使用的令牌可在页面随时删除，已使用的令牌再删除会返回 404。
 `--packages-dir` 中需放置文件名同时包含 `rebleach` 与 `agent` 的 `.exe` 安装包，否则 `/bootstrap/agent` 返回 404。
 
+### Web 只读查看与录制
+
+为在线会话签发一次性票据后，浏览器与录制端都凭票据接入，全程不建立 WebRTC：
+
+```powershell
+# 1) 签发 view / record 票据（需 sessions:control 权限，TTL 30 秒）
+curl -X POST "https://signal.example.com/api/v1/sessions/<session_id>/ticket" `
+  -H "Authorization: Bearer rbt_..." -H "Content-Type: application/json" `
+  -d '{"mode":"view"}'
+
+# 2) 浏览器打开（票据一次性；mode=record 时页面仍可查看，但禁止 media_feedback）
+https://signal.example.com/viewer?ticket=<ticket>
+
+# 3) 只读录制，本端没有任何输入发送路径
+rebleach-recorder --server wss://signal.example.com/ws --target <device_id> `
+  --ticket "<record 票据>" --out ./recordings
+```
+
+录制产物为 `rec-*.mp4`（仅视频轨，H.264 不转码）与 `rec-*.wav` / `.ogg`
+（48kHz 双声道）。默认 300 秒或 2GiB 分段；参数集变化、断线重连都会从下一个关键帧换段。
+完整契约见 [Phase 2 · Web 查看端协议](docs/Phase2-WebViewer-协议.md)。
+
 ### 命令行 SSH 接入
 
 ```powershell
@@ -258,6 +318,7 @@ ssh rbl-<device_id>
 ## 文档
 
 - [使用说明（GUI / CLI / SSH / 服务端接入）](docs/Rebleach-使用说明.md)
+- [Phase 2 · Web 只读查看端协议](docs/Phase2-WebViewer-协议.md)
 - [Usage guide (English)](docs/Rebleach-Usage.md)
 
 ## License

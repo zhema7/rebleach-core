@@ -6,7 +6,7 @@
 
 **Turn any Windows machine into a workstation you can reach from anywhere.**
 
-Low-latency screen, unattended agent, CLI and SSH automation — one protocol for all of it.
+Low-latency screen, unattended agent, CLI and SSH automation, plus read-only browser viewing and recording — one protocol for all of it.
 
 [简体中文](README.md) · [Usage guide](docs/Rebleach-Usage.md) · [Server setup](#run-the-server) · [CLI access](#ssh-access-from-the-cli)
 
@@ -55,6 +55,13 @@ Low-latency screen, unattended agent, CLI and SSH automation — one protocol fo
   so even older systems without a GPU or WGC can still produce frames.
 - **GPU downscaling + H.264 encoding**: captured textures are scaled to the target resolution on the GPU before encoding,
   avoiding per-pixel CPU copies. Bitrate and frame rate are adjustable at runtime.
+- **NV12 direct output**: when WGC supports it, the GPU outputs NV12 straight to the encoder, skipping BGRA read-back and
+  per-pixel conversion. After three consecutive conversion failures the agent falls back to BGRA automatically
+  (`REBLEACH_CAPTURE_FMT=bgra` forces the fallback path for verification).
+- **High-refresh-rate throttling**: frames are dropped before GPU scaling and read-back according to the target frame rate,
+  so 144 Hz displays no longer trigger a full-screen read-back per frame.
+- **Adaptive backlog**: the encode queue adjusts between 60–150 ms based on RTT, loss, and queueing time instead of a fixed threshold.
+- **Optional hardware encoding**: `--features hw-h264` enables Media Foundation hardware H.264 with automatic fallback to openh264.
 - **Multi-monitor support**: switch the capture target from the controller's dropdown; virtual displays are marked with `💻`.
 - **Remote virtual display management**: the agent plugs/unplugs virtual monitors via the usbmmidd driver's `IOCTL_PLUG`.
   New displays are automatically placed to the right of the physical screen, preventing coordinate gaps that make the
@@ -73,6 +80,23 @@ Low-latency screen, unattended agent, CLI and SSH automation — one protocol fo
 - **LAN direct mode**: UDP broadcast discovery plus a built-in mini signaling server on the agent. Devices on the same subnet
   can connect without a public server and authenticate with a LAN passcode.
 - **Automatic reconnect** and session keep-alive while the screen is locked (the session is not torn down, so no re-registration is needed after unlock).
+
+### Read-only web viewer and recording
+- **Web viewer**: the server issues a one-time session ticket (30 s TTL, `mode:"view"`). Open `/viewer?ticket=…` in a browser
+  and receive H.264 plus PCM over the existing signaling WebSocket — no client install and no WebRTC.
+- **Input injection blocked at the protocol layer**: viewers may only send `hello` / `ping` / `request_keyframe` / `media_feedback`.
+  Mouse, keyboard, clipboard, terminal, and file messages are rejected by both the server and the agent.
+- **RBF1 media frames**: a 22-byte header (kind / key frame / fragmentation / seq / timestamp / resolution or sample rate),
+  Annex-B H.264 video, and 48 kHz stereo s16le audio, fragmented by `seq` when a frame exceeds the WS limit.
+- **Standalone `rebleach-recorder`**: connect with a `mode:"record"` ticket. H.264 is muxed into MP4 **without transcoding**
+  (video track only); audio is written separately as WAV or Ogg. Segments default to 300 s or 2 GiB, and reconnects resume
+  from the next key frame.
+- **Recording never blocks the session**: disk writes run on a separate thread with a bounded queue; slow disks only drop
+  and count frames.
+- **System audio**: WASAPI loopback capture resampled to 48 kHz. With the `opus` feature, audio is sent as `AFOP` packets;
+  otherwise the compatible raw PCM path is used.
+- **Capture pipeline mutual exclusion**: the agent never runs web push and a WebRTC controller session at the same time;
+  web push pauses while a controller is connected and resumes after the last controller disconnects.
 
 ### Terminal and CLI automation
 - **`exec`**: run one-off remote commands and get the agent's real exit code and plain-text output
@@ -97,6 +121,10 @@ Low-latency screen, unattended agent, CLI and SSH automation — one protocol fo
 - **TURN REST ephemeral credentials**: the server signs short-lived TURN accounts with `static-auth-secret`, so long-term
   secrets never reach clients.
 - Device identities are signed with **Ed25519** key pairs rather than guessable device numbers.
+- **Fleets and API tokens**: `/api/v1/fleets` assigns devices and policies per fleet; API tokens and one-time session
+  tickets are stored as SHA-256 digests only and can be revoked at any time.
+- **Read-only viewer page**: `/viewer` is ticket-protected, and the server fans media out per device in-process so
+  multiple viewers share a single encoded stream.
 
 ### Packaging and updates
 - Tauri produces two separate installers: `Rebleach Controller` and `Rebleach Agent`.
@@ -112,6 +140,10 @@ Low-latency screen, unattended agent, CLI and SSH automation — one protocol fo
 |---|---|
 | Signaling/media separation | H.264 frames bypass Tauri IPC and are streamed to the frontend over a local `127.0.0.1` WebSocket binary channel, avoiding JSON serialization and base64 CPU overhead |
 | Capture buffer reuse | Frame pool plus read-back buffer pool reuse allocated `Vec`s per frame, avoiding ~9 MB allocations per frame at 1080p |
+| RBF1 single-hop media | Web viewers skip WebRTC and send H.264 / PCM frames with a 22-byte header over the signaling WS; the server validates length and kind, then fans out per device |
+| Transcode-free recording | H.264 Annex-B is only repackaged (Annex-B → AVCC) into MP4, avoiding the CPU cost and quality loss of a second encode |
+| NV12 direct output | The GPU outputs NV12 straight to the encoder after scaling, skipping BGRA read-back and per-pixel conversion, with automatic fallback |
+| Adaptive backlog | The encode queue adapts to RTT / loss / queueing time instead of a fixed threshold, balancing latency and jitter |
 | Session 0 → user session | The service runs as SYSTEM and spawns the tray agent in the logged-in session with `CreateProcessAsUser`, combining boot auto-start / windowless operation with access to the real desktop |
 | DPI-correct input injection | The capture side sends the "encoded frame → physical coordinates" scale and screen origin to the injection module via `set_mapping` |
 | Display layout API | Virtual display layout uses `QueryDisplayConfig` + `SetDisplayConfig` (path/mode arrays) instead of `ChangeDisplaySettingsEx`, which IDD drivers may roll back |
@@ -127,11 +159,16 @@ rebleach-core/
 ├── client/                 Cross-platform core library (session, WebRTC, capture, injection, protocol) + CLI
 │   ├── src/cli.rs          CLI subcommands (exec / tunnel / ssh-config / setup ...)
 │   ├── src/sshd.rs         Built-in SSH server and authorized-key sync
-│   ├── src/bin/            rebleach-client / rebleach-proxy
+│   ├── src/rbf1.rs         RBF1 media frame format (web viewer / recorder)
+│   ├── src/webviewer.rs    Read-only web push (no WebRTC)
+│   ├── src/recorder.rs     Recording: MP4 muxing, WAV/Ogg, segmentation, audit
+│   ├── src/audio*.rs       System audio capture (WASAPI loopback) and Opus framing
+│   ├── src/hwenc.rs        Optional hardware H.264 encoding (Media Foundation)
+│   ├── src/bin/            rebleach-client / rebleach-proxy / rebleach-recorder
 │   └── examples/           CLI / LAN end-to-end tests
 ├── server/                 Signaling / management service (axum)
-│   ├── src/main.rs         Server and public enrollment routes (/bootstrap/*, /agent/ssh-keys)
-│   └── web/                Admin pages (devices / grants / packages / audit / access)
+│   ├── src/main.rs         Signaling, management APIs (fleets / tokens / sessions / tickets), public enrollment routes
+│   └── web/                Admin pages + /viewer read-only page + local mocks
 ├── app/
 │   ├── src-tauri/          Tauri controller and agent
 │   │   ├── src/
@@ -147,7 +184,7 @@ rebleach-core/
 │   ├── ui/                 Controller frontend (vanilla HTML/JS)
 │   ├── ui-agent/           Agent empty window
 │   └── ui-shim/            UIAccess helper process
-├── docs/                   Usage and deployment documentation (Chinese)
+├── docs/                   Usage and deployment documentation, plus the Phase 2 web viewer protocol
 └── Cargo.toml              Workspace (Rust 2024)
 ```
 
@@ -160,6 +197,12 @@ Prerequisites: Rust 1.80+, WebView2 Runtime, NSIS (downloaded automatically by T
 ```bash
 # Core library / server
 cargo build --release
+
+# Optional: system audio over Opus (requires libopus; on Windows place opus.lib + opus.dll)
+cargo build --release --features opus
+
+# Optional: Windows hardware H.264 encoding (Media Foundation, off by default, auto-fallback)
+cargo build --release --features hw-h264
 
 # Controller installer
 cd app
@@ -219,6 +262,29 @@ Tokens are single-use and expire automatically. Unused tokens can be deleted at 
 Place an `.exe` installer whose filename contains both `rebleach` and `agent` in `--packages-dir`, otherwise
 `/bootstrap/agent` returns 404.
 
+### Read-only viewing and recording
+
+After issuing a one-time ticket for an online session, both the browser and the recorder connect with that ticket
+and never establish WebRTC:
+
+```powershell
+# 1) Issue a view / record ticket (requires sessions:control, 30 s TTL)
+curl -X POST "https://signal.example.com/api/v1/sessions/<session_id>/ticket" `
+  -H "Authorization: Bearer rbt_..." -H "Content-Type: application/json" `
+  -d '{"mode":"view"}'
+
+# 2) Open in a browser (one-time ticket; record mode still displays but forbids media_feedback)
+https://signal.example.com/viewer?ticket=<ticket>
+
+# 3) Read-only recording; this binary has no path for sending input
+rebleach-recorder --server wss://signal.example.com/ws --target <device_id> `
+  --ticket "<record ticket>" --out ./recordings
+```
+
+Output is `rec-*.mp4` (video track only, H.264 not transcoded) plus `rec-*.wav` / `.ogg`
+(48 kHz stereo). Segments default to 300 s or 2 GiB; parameter-set changes and reconnects start a new segment
+at the next key frame. See the [Phase 2 web viewer protocol](docs/Phase2-WebViewer-协议.md) for the full contract.
+
 ### SSH access from the CLI
 
 ```powershell
@@ -273,6 +339,7 @@ walkthrough.
 
 - [Usage guide (English: GUI / CLI / SSH / server enrollment)](docs/Rebleach-Usage.md)
 - [使用说明（简体中文）](docs/Rebleach-使用说明.md)
+- [Phase 2 · Web viewer protocol](docs/Phase2-WebViewer-协议.md)
 
 ## License
 
