@@ -34,6 +34,8 @@ pub mod webviewer;
 pub mod recorder;
 pub mod session;
 pub mod term;
+/// UIA 元素级寻址（被控端执行；非 Windows 构建返回明确的不支持错误）
+pub mod uia;
 pub mod tunnel;
 pub mod headless;
 pub mod asciicast;

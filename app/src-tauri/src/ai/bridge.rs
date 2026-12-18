@@ -198,7 +198,7 @@ pub async fn rpc_call(state: &BridgeState, method: &str, params: Value) -> Resul
                     }));
                 }
             };
-            if name == "rb_screenshot" {
+            if matches!(name, "rb_screenshot" | "rb_observe") {
                 let b64 = result.get("image_base64").and_then(|v| v.as_str()).unwrap_or("");
                 let mut meta = result.clone();
                 if let Some(obj) = meta.as_object_mut() {

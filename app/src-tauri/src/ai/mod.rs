@@ -126,7 +126,24 @@ pub struct RuntimeInner {
     approvals: Vec<(String, String)>,
     events: Vec<Value>,
     next_event_seq: usize,
+    /// 最近一次真正看到远程画面的时刻（rb_screenshot / rb_observe 成功）
+    last_observed: Option<Instant>,
+    /// 最近一次改变远程状态的动作时刻（点击/输入/按键/滚轮/命令等）
+    last_action: Option<Instant>,
 }
+
+/// 任务内「观测 → 动作 → 再观测」的时序记录。
+/// rb_done 据此校验模型声称的 verified，不允许在没有新画面时宣称结果已验证。
+#[derive(Debug, Clone, Copy)]
+pub struct ObservationStatus {
+    pub observed_age: Option<Duration>,
+    pub action_age: Option<Duration>,
+    /// 最近一次观测发生在最近一次动作之后，且不超过 `OBSERVATION_FRESH`
+    pub fresh_after_action: bool,
+}
+
+/// 判定「刚看过画面」的时间窗：超过这个时长的观测不足以支撑完成声明。
+pub const OBSERVATION_FRESH: Duration = Duration::from_secs(45);
 
 #[derive(Clone)]
 pub struct TaskControl {
@@ -158,6 +175,8 @@ impl AgentRuntime {
         g.approvals.clear();
         g.events.clear();
         g.next_event_seq = 0;
+        g.last_observed = None;
+        g.last_action = None;
         Ok(task)
     }
 
@@ -302,6 +321,32 @@ impl AgentRuntime {
     pub fn reset_connection(&self) {
         self.stop_task();
     }
+
+    /// 记录一次有效观测（看到了远程画面）。
+    pub fn note_observation(&self) {
+        self.inner.lock().last_observed = Some(Instant::now());
+    }
+
+    /// 记录一次改变远程状态的动作。
+    pub fn note_action(&self) {
+        self.inner.lock().last_action = Some(Instant::now());
+    }
+
+    pub fn observation_status(&self) -> ObservationStatus {
+        let g = self.inner.lock();
+        let observed_age = g.last_observed.map(|t| t.elapsed());
+        let action_age = g.last_action.map(|t| t.elapsed());
+        let fresh_after_action = match (g.last_observed, g.last_action) {
+            (Some(seen), Some(act)) => seen >= act && seen.elapsed() <= OBSERVATION_FRESH,
+            (Some(seen), None) => seen.elapsed() <= OBSERVATION_FRESH,
+            (None, _) => false,
+        };
+        ObservationStatus {
+            observed_age,
+            action_age,
+            fresh_after_action,
+        }
+    }
 }
 
 pub struct ToolContext {
@@ -319,12 +364,15 @@ impl ToolContext {
         self.session.peer_id().unwrap_or_else(|| "unknown".into())
     }
 
-    pub async fn approve(
+    /// `force` 非空表示规则层判定的高危动作（如格式化磁盘、删除系统项），
+    /// 即使 full_auto 也必须人工确认——这是"双层安全"里不依赖模型判断的一层。
+    pub async fn approve_with(
         &self,
         tool: &str,
         risk: &str,
         summary: String,
         args: Value,
+        force: Option<&str>,
     ) -> Result<(), String> {
         let _ = risk;
         let risk_enum = match risk {
@@ -332,9 +380,13 @@ impl ToolContext {
             "normal" => policy::Risk::Normal,
             _ => policy::Risk::Read,
         };
-        if !policy::should_confirm(self.settings.permission_mode, risk_enum) {
+        if force.is_none() && !policy::should_confirm(self.settings.permission_mode, risk_enum) {
             return Ok(());
         }
+        let summary = match force {
+            Some(reason) => format!("{summary}｜⚠️ 高危操作（{reason}），必须人工确认"),
+            None => summary,
+        };
         let Some(task) = self.task.as_ref() else {
             // MCP 没有内置任务时仍需审批；使用每次连接独立的任务 ID。
             let task_id = self.external_task_id.clone().unwrap_or_else(|| "mcp-external".into());

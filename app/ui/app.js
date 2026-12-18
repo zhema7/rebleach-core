@@ -1421,6 +1421,11 @@ function aiRenderLiveEvent(e) {
   }
   if (e.kind === 'task_done' || e.kind === 'task_error') {
     appendAiEvent({ kind: e.kind, text: e.text || e.summary || '任务结束' });
+    return;
+  }
+  if (e.kind === 'human_override') {
+    appendAiEvent({ kind: 'human_override', text: e.text || '检测到人工操作，智能体任务已停止' });
+    aiSetRunning(false);
   }
 }
 
@@ -1446,6 +1451,8 @@ function aiRenderStoredEvent(e) {
     appendAiEvent({ kind: 'task_error', text: d.error || '任务失败' });
   } else if (e.kind === 'model_request') {
     appendAiEvent({ kind: 'model_request', text: `第 ${d.step || '?'} 步：等待模型响应…`, quiet: true });
+  } else if (e.kind === 'human_override') {
+    appendAiEvent({ kind: 'human_override', text: d.reason || '检测到人工操作，智能体任务已停止' });
   }
 }
 
@@ -1466,6 +1473,7 @@ function appendAiEvent(e) {
     tool_result: `结果 ${e.name || ''}`,
     task_done: '已结束',
     task_error: '错误',
+    human_override: '人工接管',
   })[e.kind] || e.kind;
   card.appendChild(label);
   if (e.text) {

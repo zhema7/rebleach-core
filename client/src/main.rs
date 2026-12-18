@@ -447,6 +447,14 @@ fn run_controller(rt: &tokio::runtime::Runtime, cli: LegacyArgs) -> Result<()> {
         }
         SessionEvent::TermExit { sid, code } => info!("🖥️ 终端 {sid} 退出 code={code}"),
         SessionEvent::TermErr { sid, msg } => warn!("🖥️ 终端 {sid} 错误: {msg}"),
+        SessionEvent::UiResponse { id, ok, error, .. } => {
+            // CLI 没有元素寻址入口，这里只记录，避免未使用的分支报错。
+            if ok {
+                debug!("🧩 UIA 响应 #{id} 成功");
+            } else {
+                warn!("🧩 UIA 响应 #{id} 失败: {error}");
+            }
+        }
     });
 
     let cfg = session_config(&cli);

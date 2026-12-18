@@ -355,6 +355,24 @@ pub enum ControlMsg {
         #[serde(default)]
         hint: String,
     },
+    /// 主控端 → 被控端：UIA 元素寻址请求（智能体用）。
+    /// op: windows / tree / find / invoke / set_value；args 为各操作的参数对象。
+    /// 用 id 关联响应，旧被控端解析失败会直接忽略该消息。
+    UiRequest {
+        id: u64,
+        op: String,
+        #[serde(default)]
+        args: serde_json::Value,
+    },
+    /// 被控端 → 主控端：UIA 请求响应（ok=true 时 data 为结果，否则 error 为原因）
+    UiResponse {
+        id: u64,
+        ok: bool,
+        #[serde(default)]
+        data: serde_json::Value,
+        #[serde(default)]
+        error: String,
+    },
 }
 
 /// 显示器描述（被控端 → 主控端）

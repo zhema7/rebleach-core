@@ -126,7 +126,8 @@ async fn main() -> Result<()> {
             | SessionEvent::TermOpened { .. }
             | SessionEvent::TermData { .. }
             | SessionEvent::TermExit { .. }
-            | SessionEvent::TermErr { .. } => {}
+            | SessionEvent::TermErr { .. }
+            | SessionEvent::UiResponse { .. } => {}
         })
     };
 

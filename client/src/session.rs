@@ -522,6 +522,13 @@ pub enum SessionEvent {
     TermExit { sid: u16, code: i32 },
     /// 终端错误
     TermErr { sid: u16, msg: String },
+    /// UIA 请求的异步响应（主控端按 id 匹配等待中的调用）
+    UiResponse {
+        id: u64,
+        ok: bool,
+        data: serde_json::Value,
+        error: String,
+    },
 }
 
 pub type EventSink = Arc<dyn Fn(SessionEvent) + Send + Sync>;
@@ -1751,6 +1758,17 @@ async fn setup_controller(
                         buffered,
                     }),
                     ControlMsg::Log { level, msg } => sink2(SessionEvent::Log { level, msg }),
+                    ControlMsg::UiResponse {
+                        id,
+                        ok,
+                        data,
+                        error,
+                    } => sink2(SessionEvent::UiResponse {
+                        id,
+                        ok,
+                        data,
+                        error,
+                    }),
                     ControlMsg::DriverStatus {
                         has_driver,
                         active_count,
@@ -3172,6 +3190,38 @@ async fn setup_controlled(
                                     }
                                 }
                                 ControlMsg::QueryDriverStatus => { push_driver_status(&dc_cmd).await; }
+                                ControlMsg::UiRequest { id, op, args } => {
+                                    // UIA 会阻塞（COM/跨进程调用），必须放到阻塞线程池，
+                                    // 否则一个卡死的目标应用会拖住整条控制通道。
+                                    let dc_ui = dc_cmd.clone();
+                                    tokio::spawn(async move {
+                                        let result = tokio::task::spawn_blocking(move || {
+                                            crate::uia::handle_op(&op, &args)
+                                        })
+                                        .await;
+                                        let msg = match result {
+                                            Ok(Ok(data)) => ControlMsg::UiResponse {
+                                                id,
+                                                ok: true,
+                                                data,
+                                                error: String::new(),
+                                            },
+                                            Ok(Err(error)) => ControlMsg::UiResponse {
+                                                id,
+                                                ok: false,
+                                                data: serde_json::Value::Null,
+                                                error,
+                                            },
+                                            Err(e) => ControlMsg::UiResponse {
+                                                id,
+                                                ok: false,
+                                                data: serde_json::Value::Null,
+                                                error: format!("UIA 调用线程失败: {e}"),
+                                            },
+                                        };
+                                        let _ = dc_ui.send_text(msg.to_json()).await;
+                                    });
+                                }
                                 other => control::handle_msg(other),
                             }
                         })

@@ -69,6 +69,9 @@ struct SessionHandle {
     next_agent_sid: AtomicU16,
     monitors: Arc<parking_lot::Mutex<Vec<rebleach_client::protocol::MonitorDesc>>>,
     clipboard: Arc<parking_lot::Mutex<Option<String>>>,
+    /// UIA 请求等待表：id → 响应投递（被控端 UiResponse 按 id 回来）
+    ui_pending: Arc<parking_lot::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<(bool, serde_json::Value, String)>>>>,
+    next_ui_id: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -138,6 +141,33 @@ impl AgentSession for ControllerSession {
         frame.remember_coordinates(&h.frame_cache);
         Ok(frame)
     }
+
+    async fn observe(&self, max_width: u32) -> Result<ObservedFrame, String> {
+        let h = self.handle()?;
+        h.frame_cache.activate();
+        let session = self.clone();
+        // 只等 1.2s：优先复用缓存帧，等不到就退回旧帧并由调用方标注帧龄。
+        let frame = h.frame_cache
+            .quick(
+                max_width,
+                std::time::Duration::from_millis(1200),
+                move || {
+                    let s = session.clone();
+                    async move { s.request_keyframe().await }
+                },
+            )
+            .await?;
+        frame.remember_coordinates(&h.frame_cache);
+        Ok(frame)
+    }
+
+    fn screenshot_size(&self) -> Option<(u32, u32)> {
+        self.shared
+            .lock()
+            .as_ref()
+            .and_then(|h| h.frame_cache.screenshot_size())
+    }
+
     fn map_screenshot_point(&self, x: u32, y: u32) -> Result<(u32, u32), String> {
         self.handle()?.frame_cache.map_point(x, y)
     }
@@ -156,6 +186,34 @@ impl AgentSession for ControllerSession {
 
     fn remote_clipboard(&self) -> Option<String> {
         self.shared.lock().as_ref().and_then(|h| h.clipboard.lock().clone())
+    }
+
+    async fn ui(&self, op: &str, args: serde_json::Value, timeout: std::time::Duration) -> Result<serde_json::Value, String> {
+        let h = self.handle()?;
+        let id = h.next_ui_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        h.ui_pending.lock().insert(id, tx);
+        if let Err(e) = h.input_tx.send(ControlMsg::UiRequest {
+            id,
+            op: op.to_string(),
+            args,
+        }) {
+            h.ui_pending.lock().remove(&id);
+            return Err(format!("UIA 请求发送失败: {e}"));
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok((true, data, _))) => Ok(data),
+            Ok(Ok((false, _, error))) => Err(if error.is_empty() {
+                "被控端返回 UIA 失败（无详细原因）".into()
+            } else {
+                error
+            }),
+            Ok(Err(_)) => Err("UIA 响应通道已关闭（会话可能已断开）".into()),
+            Err(_) => {
+                h.ui_pending.lock().remove(&id);
+                Err("等待被控端 UIA 响应超时：可能是不支持该能力的旧版 Agent，或目标界面不可访问".into())
+            }
+        }
     }
 
     async fn exec(&self, command: &str, timeout: std::time::Duration) -> Result<TermOutput, String> {
@@ -202,7 +260,10 @@ impl AgentSession for ControllerSession {
                 return Err(format!("远程终端打开失败: {e}"));
             }
         }
-        let script = format!("@echo off\r\n{command}\r\necho RB_EXIT_CODE=%ERRORLEVEL%\r\nexit\r\n");
+        // 末尾不再跟 `exit`：退出码靠哨兵行回传，哨兵一到即判定完成。
+        // 旧实现只认被控端 TermExit，终端真正退出的时机不可控（实测命令 1s 就跑完，
+        // 却一直等到超时才返回 timed_out:true / exit_code:null）。
+        let script = format!("@echo off\r\n{command}\r\necho RB_EXIT_CODE=%ERRORLEVEL%\r\n");
         if !session::term_send(rebleach_client::term::TermMsg::Data {
             sid,
             data: script.into_bytes(),
@@ -211,34 +272,58 @@ impl AgentSession for ControllerSession {
         }
         let deadline = tokio::time::Instant::now() + timeout;
         let mut text = String::new();
-        let mut code = None;
+        let mut code: Option<i32> = None;
         loop {
             if let Some(out) = rx.borrow_and_update().clone() {
-                text = out.text;
-                code = out.code;
+                if let Some(e) = out.error {
+                    let _ = session::term_send(rebleach_client::term::TermMsg::Exit { sid, code: 1 });
+                    return Err(format!("远程终端错误: {e}"));
+                }
+                // 只取更长的文本：TermErr 等事件会带空 text，不能把已有输出覆盖掉。
+                if out.text.len() >= text.len() {
+                    text = out.text;
+                }
                 if out.code.is_some() {
+                    code = out.code;
+                    break;
+                }
+                // 增量解析哨兵：每次输出到达就尝试提取退出码，命中立即返回。
+                if let Some(c) = extract_rb_exit_code(&text) {
+                    code = Some(c);
                     break;
                 }
             }
             let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remain.is_zero() {
-                let _ = session::term_send(rebleach_client::term::TermMsg::Exit { sid, code: 1 });
-                return Ok(TermOutput { text: clean_terminal_output(&text), code, timed_out: true, opened: true, error: None });
+                break;
             }
             match tokio::time::timeout(remain, rx.changed()).await {
-                Err(_) => {
-                    let _ = session::term_send(rebleach_client::term::TermMsg::Exit { sid, code: 1 });
-                    return Ok(TermOutput { text: clean_terminal_output(&text), code, timed_out: true, opened: true, error: None });
-                }
+                Err(_) => break,
                 Ok(Err(_)) => break,
                 Ok(Ok(())) => {}
             }
         }
+        // 超时或通道关闭时再扫一次完整缓冲：命令可能刚好在截止前跑完，
+        // 但哨兵行所在的那次数据还没通过 watch 通道投递过来。
         if code.is_none() {
+            let buffered = h.term_buffers.lock().get(&sid).cloned().unwrap_or_default();
+            if buffered.len() > text.len() {
+                text = buffered;
+            }
             code = extract_rb_exit_code(&text);
         }
-        let _ = session::term_send(rebleach_client::term::TermMsg::Exit { sid, code: code.unwrap_or(0) });
-        Ok(TermOutput { text: clean_terminal_output(&text), code, timed_out: false, opened: true, error: None })
+        let timed_out = code.is_none();
+        let _ = session::term_send(rebleach_client::term::TermMsg::Exit {
+            sid,
+            code: if timed_out { 1 } else { code.unwrap_or(0) },
+        });
+        Ok(TermOutput {
+            text: clean_terminal_output(&text),
+            code,
+            timed_out,
+            opened: true,
+            error: None,
+        })
     }
 }
 
@@ -304,6 +389,37 @@ fn extract_rb_exit_code(raw: &str) -> Option<i32> {
     raw.lines().rev().find_map(|line| {
         line.trim().strip_prefix("RB_EXIT_CODE=")?.trim().parse().ok()
     })
+}
+
+#[cfg(test)]
+mod exec_sentinel_tests {
+    use super::{clean_terminal_output, extract_rb_exit_code};
+
+    #[test]
+    fn finds_sentinel_in_incremental_output() {
+        // 被控端是逐块回传的：哨兵行可能出现在任意一次增量里，后面还可能跟提示符。
+        let partial = "Microsoft Windows [版本 10.0]\r\nC:\\Users\\a>echo hi\r\nhi\r\n";
+        assert_eq!(extract_rb_exit_code(partial), None);
+        let done = format!("{partial}RB_EXIT_CODE=0\r\nC:\\Users\\a>");
+        assert_eq!(extract_rb_exit_code(&done), Some(0));
+    }
+
+    #[test]
+    fn parses_non_zero_and_negative_codes() {
+        assert_eq!(extract_rb_exit_code("x\r\nRB_EXIT_CODE=2\r\n"), Some(2));
+        assert_eq!(extract_rb_exit_code("RB_EXIT_CODE=-1\r\n"), Some(-1));
+        // 多个哨兵时以最后一个为准（重跑同一条命令）
+        assert_eq!(
+            extract_rb_exit_code("RB_EXIT_CODE=1\r\nmore\r\nRB_EXIT_CODE=0\r\n"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn sentinel_line_is_hidden_from_tool_output() {
+        let clean = clean_terminal_output("hi\r\nRB_EXIT_CODE=0\r\n");
+        assert_eq!(clean, "hi");
+    }
 }
 
 struct AppState {
@@ -387,7 +503,30 @@ fn js_log(level: String, msg: String) {
 }
 
 #[tauri::command]
-fn send_input(state: State<'_, AppState>, msg: ControlMsg) -> Result<(), String> {
+fn send_input(app: AppHandle, state: State<'_, AppState>, msg: ControlMsg) -> Result<(), String> {
+    // 人工优先：只要检测到真人键鼠输入，立刻停止正在运行的智能体任务，
+    // 避免人和模型同时操作同一桌面（点击/输入交错会让双方都失控）。
+    if matches!(
+        msg,
+        ControlMsg::MouseMove { .. }
+            | ControlMsg::MouseDown { .. }
+            | ControlMsg::MouseUp { .. }
+            | ControlMsg::Wheel { .. }
+            | ControlMsg::KeyDown { .. }
+            | ControlMsg::KeyUp { .. }
+    ) && let Some(task) = state.ai.active_task()
+        && !state.ai.is_cancelled(&task)
+    {
+        state.ai.stop_task();
+        let reason = "检测到人工键鼠操作，智能体任务已停止";
+        state.ai.push_event(&task.id, "human_override", serde_json::json!({ "reason": reason }));
+        let _ = app.emit(
+            "ai-event",
+            serde_json::json!({
+                "task_id": task.id, "kind": "human_override", "text": reason
+            }),
+        );
+    }
     if let Some(h) = state.session.lock().as_ref() {
         if matches!(msg, ControlMsg::KeyDown { .. } | ControlMsg::KeyUp { .. }) {
             debug!("⌨️ 输入回传: {msg:?}");
@@ -457,6 +596,9 @@ async fn connect(
     let term_buffers: Arc<parking_lot::Mutex<std::collections::HashMap<u16, String>>> =
         Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
     let term_buffers_for_sink = term_buffers.clone();
+    let ui_pending: Arc<parking_lot::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<(bool, serde_json::Value, String)>>>> =
+        Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+    let ui_pending_for_sink = ui_pending.clone();
     let sink: EventSink = Arc::new(move |ev| match ev {
         SessionEvent::Status(s) => {
             let _ = app_sink.emit("status", s);
@@ -533,6 +675,17 @@ async fn connect(
         }
         SessionEvent::TermReady => {
             let _ = app_sink.emit("term-ready", ());
+        }
+        SessionEvent::UiResponse {
+            id,
+            ok,
+            data,
+            error,
+        } => {
+            // 只投递给还在等的那次调用；超时后已移除的响应直接丢弃。
+            if let Some(tx) = ui_pending_for_sink.lock().remove(&id) {
+                let _ = tx.send((ok, data, error));
+            }
         }
         SessionEvent::TermOpened { sid } => {
             term_registry_for_sink.publish(sid, TermOutput {
@@ -703,6 +856,8 @@ async fn connect(
         next_agent_sid: AtomicU16::new(1),
         monitors,
         clipboard,
+        ui_pending,
+        next_ui_id: std::sync::atomic::AtomicU64::new(0),
     }));
     Ok(())
 }

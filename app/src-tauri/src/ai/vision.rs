@@ -190,6 +190,57 @@ impl FrameCache {
         Ok((rx, ry))
     }
 
+    /// 最近一次截图（或 rb_observe）的图片尺寸；归一化坐标换算要用。
+    pub fn screenshot_size(&self) -> Option<(u32, u32)> {
+        self.last_screenshot.lock().map(|s| (s.width, s.height))
+    }
+
+    /// 快速观察：优先返回 1.5s 内的缓存帧；过期时请求关键帧并最多等 `wait`。
+    /// 与 `snapshot` 的区别是不做 8s 长等待，便于模型在每步之间低成本确认画面。
+    pub async fn quick(
+        &self,
+        max_width: u32,
+        wait: Duration,
+        request_keyframe: impl AsyncFn() -> Result<(), String>,
+    ) -> Result<ObservedFrame, String> {
+        const FRESH: Duration = Duration::from_millis(1500);
+        self.activate();
+        *self.last_used.lock() = Instant::now();
+        if let Some(f) = self.cached_fresh(max_width, FRESH) {
+            return Ok(f);
+        }
+        request_keyframe().await?;
+        let deadline = Instant::now() + wait;
+        loop {
+            if let Some(f) = self.cached_fresh(max_width, FRESH) {
+                return Ok(f);
+            }
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                // 等不到新帧就退回任意缓存帧，由调用方按 age_ms 标注是否过期。
+                return self
+                    .fresh_jpeg(max_width, false)
+                    .ok_or_else(|| "暂无可用画面：请先调用 rb_screenshot 建立画面".to_string());
+            }
+            let _ = tokio::time::timeout(remain.min(Duration::from_millis(300)), self.notify.notified())
+                .await;
+        }
+    }
+
+    /// 缓存帧且年龄不超过 `max_age`；after_action 依据最近一次动作时间判定。
+    fn cached_fresh(&self, max_width: u32, max_age: Duration) -> Option<ObservedFrame> {
+        let f = self.inner.lock().decoded.clone()?;
+        if f.at.elapsed() > max_age {
+            return None;
+        }
+        let after_action = self
+            .last_action
+            .lock()
+            .is_none_or(|t| f.at >= t);
+        drop(f);
+        self.fresh_jpeg(max_width, after_action)
+    }
+
     pub async fn snapshot(
         &self,
         max_width: u32,

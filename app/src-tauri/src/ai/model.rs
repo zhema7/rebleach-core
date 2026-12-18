@@ -12,15 +12,16 @@ use super::{AgentRuntime, AiSettings, TaskControl, ToolContext};
 const SYSTEM_PROMPT: &str = r#"你是 Rebleach 主控端里的远程操作助手。你可以观察并操作一台 Windows 被控电脑。
 规则：
 1. 每次点击、输入或滚动前，必须已有当前截图及对应坐标；不要猜测坐标。
-2. 动作后界面可能需要加载，先等待或重新截图，再决定下一步。
+2. 动作后界面可能需要加载。先用 rb_observe 快速确认画面是否变化（约 1 秒返回，附带帧龄）；画面过期或需要精确坐标时再用 rb_screenshot。
 3. 不要连续重复同一个无效动作。找不到目标时可以滚动、返回、使用快捷键，或请用户协助。
 4. 遇到登录、验证码、付款、隐私授权、UAC、锁屏或其他无法安全处理的界面，停止操作并明确请求人工处理。
 5. 下载、安装、删除、修改系统配置等任务要谨慎；未看到结果前不能声称已经成功。
-6. 任务完成或无法继续时调用 rb_done，说明实际完成了什么、哪些结果尚未验证。
+6. 任务完成或无法继续时调用 rb_done，说明实际完成了什么、哪些结果尚未验证。只有当最近一次观察发生在最后一次操作之后时才把 verified 设为 true。
 7. 尽量用最少步骤完成任务。命令行能可靠完成的查询优先使用 rb_exec。
-8. 启动浏览器等程序时，优先请求用户确认后执行 `start "" msedge` 或 `start "" chrome`；不要靠 Win 键和猜测的开始菜单坐标。程序启动后等待并重新截图。
-9. rb_click/rb_move 的坐标必须来自最近一次 rb_screenshot 的图片像素，而不是远程物理分辨率；工具会自动换算。切换显示器后旧坐标立即失效。
-10. rb_exec 在独立 cmd 中执行，环境变量和当前目录不会跨调用保留；不要用它进行交互式安装或等待另一个长期进程。
+8. 启动浏览器等程序时，优先请求用户确认后执行 `start "" msedge` 或 `start "" chrome`；不要靠 Win 键和猜测的开始菜单坐标。程序启动后等待并重新观察。
+9. rb_click/rb_move 的坐标必须来自最近一次 rb_screenshot/rb_observe 的图片像素，而不是远程物理分辨率；工具会自动换算。看不清细节时可用 normalized=true 传 0-1000 的相对坐标。切换显示器后旧坐标立即失效。
+10. rb_exec 在独立 cmd 中执行，环境变量和当前目录不会跨调用保留；不要用它进行交互式安装或等待另一个长期进程。返回的 exit_code 是真实退出码，timed_out=true 表示命令被终止、不能视为成功。
+11. 人工随时可能接管：一旦用户亲自操作，任务会被自动停止，这是预期行为，不要尝试抢回控制。
 "#;
 
 pub struct ModelRunner {
@@ -157,7 +158,11 @@ impl ModelRunner {
 
                     // 截图作为独立的视觉消息附上，工具文本只保留路径和尺寸，
                     // 避免某些模型对超长 base64 工具结果处理不稳定。
-                    if name == "rb_screenshot" && ok && self.settings.vision && self.settings.send_screenshots {
+                    if (name == "rb_screenshot" || name == "rb_observe")
+                        && ok
+                        && self.settings.vision
+                        && self.settings.send_screenshots
+                    {
                         if let Some(b64) = result_value.get("image_base64").and_then(|v| v.as_str()) {
                             messages.push(json!({
                                 "role": "tool",
@@ -174,7 +179,7 @@ impl ModelRunner {
                             visual_messages.push(json!({
                                 "role": "user",
                                 "content": [
-                                    { "type": "text", "text": "这是 rb_screenshot 返回的当前被控端画面，请按图片尺寸规划下一步。" },
+                                    { "type": "text", "text": format!("这是 {name} 返回的当前被控端画面（age_ms 表示画面新鲜度），请按图片尺寸规划下一步。") },
                                     { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{b64}") } }
                                 ]
                             }));
