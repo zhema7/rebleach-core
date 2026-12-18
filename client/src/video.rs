@@ -2203,7 +2203,8 @@ mod tests {
         let bgra = vec![255u8; 16];
         fill_captured(&mut slot, PixelFormat::Bgra, 2, 2, &bgra);
         match &slot {
-            CapturedFrame::I420(f) => assert!(f.y.iter().all(|&y| y == 255)),
+            // 纯白 BGRA 按 BT.601 限幅应转为 Y=235（与 bgra_to_i420_white_produces_full_y 一致）
+            CapturedFrame::I420(f) => assert!(f.y.iter().all(|&y| y == 235)),
             _ => panic!("应切换为 I420 变体"),
         }
     }
