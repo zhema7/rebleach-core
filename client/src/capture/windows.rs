@@ -4,7 +4,7 @@
 // 省掉 xcap 每帧新建 staging、全尺寸回读 + 两次 20MB 克隆 + 通道交换的开销。
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -422,6 +422,64 @@ fn keep_frame() -> bool {
     due
 }
 
+/// WGC `FrameArrived` 回调的生命周期守卫。
+///
+/// `CreateFreeThreaded` 的回调运行在线程池线程上，重建采集时如果直接 Close 帧池、
+/// 释放回调闭包里的 D3D 对象，可能和仍在执行的回调竞态，表现为
+/// `GraphicsCapture.dll_unloaded` + 0xC0000005。这里用「关闭标志 + 在飞计数」
+/// 保证释放发生在所有回调退出之后。
+struct WgcCallbackState {
+    closing: AtomicBool,
+    inflight: AtomicUsize,
+}
+
+impl WgcCallbackState {
+    fn new() -> Self {
+        Self {
+            closing: AtomicBool::new(false),
+            inflight: AtomicUsize::new(0),
+        }
+    }
+
+    /// 回调入口：关闭中直接拒绝；计数后再复查一次，避免与关闭线程交错。
+    fn enter(&self) -> bool {
+        if self.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        self.inflight.fetch_add(1, Ordering::AcqRel);
+        if self.closing.load(Ordering::Acquire) {
+            self.inflight.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    fn leave(&self) {
+        self.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// 等待在飞回调全部退出；超时返回 false。
+    fn wait_idle(&self, timeout: Duration) -> bool {
+        let start = std::time::Instant::now();
+        while self.inflight.load(Ordering::Acquire) > 0 {
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+}
+
+/// 保证回调路径即使提前 return / panic 也能把在飞计数减回去。
+struct InflightGuard<'a>(&'a WgcCallbackState);
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
 pub struct Capture {
     pub src_w: u32,
     pub src_h: u32,
@@ -436,6 +494,10 @@ pub struct Capture {
     session: Option<GraphicsCaptureSession>,
     /// 帧池由它创建，保活到会话结束
     _rt_device: Option<IDirect3DDevice>,
+    /// WGC 回调生命周期守卫（仅 WGC 后端有值）
+    wgc_state: Option<Arc<WgcCallbackState>>,
+    /// `FrameArrived` 注册 token（windows 0.62 为 i64），关闭前先注销回调
+    wgc_token: Option<i64>,
     rx: Receiver<Vec<u8>>,
     /// 用完的回读缓冲环回采集回调复用（省掉每帧 9.2MB 分配）
     free_tx: SyncSender<Vec<u8>>,
@@ -672,6 +734,8 @@ impl Capture {
                 free_tx,
                 gdi_stop: None,
                 dda_stop: Some(stop),
+                wgc_state: None,
+                wgc_token: None,
                 backend: "dda",
                 fmt: gpu_format,
             });
@@ -751,9 +815,16 @@ impl Capture {
             let (tx, rx) = sync_channel::<Vec<u8>>(2);
             // 回读缓冲池：转换线程用完把 Vec 还回来，回调直接复用，不再每帧分配 9.2MB
             let (free_tx, free_rx) = sync_channel::<Vec<u8>>(3);
-            pool.FrameArrived(
+            let cb_state = Arc::new(WgcCallbackState::new());
+            let cb_state_t = cb_state.clone();
+            let frame_token = pool.FrameArrived(
                 &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
                     move |pool, _| {
+                        // 关闭阶段直接丢弃回调，避免释放帧池/D3D 对象时仍有回调在飞
+                        if !cb_state_t.enter() {
+                            return Ok(());
+                        }
+                        let _guard = InflightGuard(&cb_state_t);
                         let Some(pool) = pool.as_ref() else {
                             return Ok(());
                         };
@@ -823,6 +894,8 @@ impl Capture {
                 pool: Some(pool),
                 session: Some(session),
                 _rt_device: Some(rt_device),
+                wgc_state: Some(cb_state),
+                wgc_token: Some(frame_token),
                 rx,
                 free_tx,
                 gdi_stop: None,
@@ -887,6 +960,8 @@ impl Capture {
             pool: None,
             session: None,
             _rt_device: None,
+            wgc_state: None,
+            wgc_token: None,
             rx,
             free_tx,
             gdi_stop: Some(stop),
@@ -939,12 +1014,15 @@ impl Capture {
         }
     }
 
+    /// 停止采集：只做「拒绝新回调 + 注销回调 + 通知兜底线程」。
+    /// WGC 帧池/会话的释放统一放到 `Drop`，等回调真正退出后再 Close，
+    /// 避免重建采集时与线程池回调竞态（GraphicsCapture.dll_unloaded 崩溃）。
     pub fn stop(&self) {
-        if let Some(s) = &self.session {
-            let _ = s.Close();
+        if let Some(state) = &self.wgc_state {
+            state.closing.store(true, Ordering::Release);
         }
-        if let Some(p) = &self.pool {
-            let _ = p.Close();
+        if let (Some(p), Some(token)) = (&self.pool, self.wgc_token) {
+            let _ = p.RemoveFrameArrived(token);
         }
         if let Some(f) = &self.gdi_stop {
             f.store(true, Ordering::Relaxed);
@@ -1081,7 +1159,7 @@ impl ScreenCapture for Capture {
         self.first_frame(timeout)
     }
     fn stop(&self) {
-        self.stop();
+        Capture::stop(self);
     }
     fn recycle(&self, buf: Vec<u8>) {
         self.recycle(buf);
@@ -1094,6 +1172,34 @@ impl ScreenCapture for Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop();
+        // 等待在飞回调退出后再释放帧池/D3D 对象；极端情况下延后释放，
+        // 宁可多占用几秒内存，也不能在回调仍执行时卸载 GraphicsCapture.dll。
+        if let Some(state) = &self.wgc_state {
+            if !state.wait_idle(Duration::from_millis(800)) {
+                warn!("🖥️ WGC 回调 800ms 内未退出，保留对象以避免释放竞态");
+                // COM 对象不是 Send，无法交给后台线程释放；这里先 Close 停止出帧，
+                // 再刻意泄漏这批对象（含回调闭包里的 D3D 资源），让 GraphicsCapture.dll
+                // 保持加载直到进程退出，避免「DLL 卸载后仍有回调执行」的访问冲突。
+                // 只在极端超时路径发生，正常重建不会走到这里。
+                let pool = self.pool.take();
+                let session = self.session.take();
+                let rt = self._rt_device.take();
+                let st = self.wgc_state.take();
+                if let Some(s) = &session {
+                    let _ = s.Close();
+                }
+                if let Some(p) = &pool {
+                    let _ = p.Close();
+                }
+                std::mem::forget((st, rt, session, pool));
+            }
+        }
+        if let Some(s) = self.session.take() {
+            let _ = s.Close();
+        }
+        if let Some(p) = self.pool.take() {
+            let _ = p.Close();
+        }
     }
 }
 
